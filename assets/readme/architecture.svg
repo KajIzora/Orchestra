@@ -15,7 +15,7 @@
 
   <rect width="860" height="440" rx="16" fill="#f6f7f9"/>
   <text x="40" y="44" font-size="20" font-weight="700" fill="#2c3245">How Orchestra fits together</text>
-  <text x="40" y="68" font-size="13" fill="#9aa1ac">Everything runs locally on your Mac. Nothing leaves the machine.</text>
+  <text x="40" y="68" font-size="13" fill="#9aa1ac">The task board runs locally on your Mac. Optional integrations can contact providers.</text>
 
   <!-- LEFT: Signal sources -->
   <text x="40" y="108" font-size="12" font-weight="700" fill="#6b7280" letter-spacing="0.5">SIGNAL SOURCES</text>
@@ -23,19 +23,19 @@
   <g font-size="13" fill="#2c3245">
     <rect x="40" y="124" width="220" height="46" rx="10" fill="#ffffff" stroke="#e2e5ea"/>
     <text x="60" y="143" font-weight="600">Agent hooks</text>
-    <text x="60" y="160" font-size="11" fill="#6b7280">Claude Code · Codex · Cursor · Gemini</text>
+    <text x="60" y="160" font-size="11" fill="#6b7280">Claude Code · Codex · Antigravity</text>
 
     <rect x="40" y="184" width="220" height="46" rx="10" fill="#ffffff" stroke="#e2e5ea"/>
     <text x="60" y="203" font-weight="600">Chrome extension</text>
-    <text x="60" y="220" font-size="11" fill="#6b7280">ChatGPT · Claude · Gemini in browser</text>
+    <text x="60" y="220" font-size="11" fill="#6b7280">ChatGPT · Gemini · Claude Cowork</text>
 
     <rect x="40" y="244" width="220" height="46" rx="10" fill="#ffffff" stroke="#e2e5ea"/>
     <text x="60" y="263" font-weight="600">Process watcher</text>
     <text x="60" y="280" font-size="11" fill="#6b7280">Any terminal PID you point it at</text>
 
     <rect x="40" y="304" width="220" height="46" rx="10" fill="#ffffff" stroke="#e2e5ea"/>
-    <text x="60" y="323" font-weight="600">Desktop apps</text>
-    <text x="60" y="340" font-size="11" fill="#6b7280">Cursor · Antigravity · Cowork</text>
+    <text x="60" y="323" font-weight="600">App records</text>
+    <text x="60" y="340" font-size="11" fill="#6b7280">ChatGPT app · Grok · Antigravity</text>
   </g>
 
   <!-- arrows to server -->
@@ -61,5 +61,5 @@
   <text x="735" y="240" font-size="11" fill="#e0f3ec" text-anchor="middle">browser · desktop</text>
   <text x="735" y="256" font-size="11" fill="#e0f3ec" text-anchor="middle">menu-bar badge</text>
 
-  <text x="650" y="304" font-size="11" fill="#9aa1ac">Every agent, one place.</text>
+  <text x="650" y="304" font-size="11" fill="#9aa1ac">Supported agents, one place.</text>
 </svg>

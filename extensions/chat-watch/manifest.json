@@ -1,9 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Orchestra Chat Watch",
-  "version": "0.5.20",
-  "description": "Syncs ChatGPT, Claude, and Gemini tab state to Orchestra for browser chat watching.",
-  "permissions": ["activeTab", "tabs", "storage", "webRequest", "alarms"],
+  "version": "0.2.2",
+  "description": "Sends supported browser chat and Claude web task state to local Orchestra with optional live reply streaming.",
+  "permissions": [
+    "scripting",
+    "storage",
+    "tabs"
+  ],
   "host_permissions": [
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
@@ -19,15 +23,17 @@
     {
       "matches": [
         "https://chatgpt.com/*",
-        "https://chat.openai.com/*",
-        "https://claude.ai/*",
-        "https://gemini.google.com/*"
+        "https://chat.openai.com/*"
       ],
       "js": [
-        "spoofer.js"
+        "chatgpt-history-consent.js"
       ],
-      "run_at": "document_start",
-      "world": "MAIN"
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["gemini-usage-signals.js", "gemini-usage-bridge.js"],
+      "run_at": "document_idle"
     },
     {
       "matches": [
@@ -37,29 +43,82 @@
         "https://gemini.google.com/*"
       ],
       "js": [
-        "privacy-settings.js",
-        "gemini-watch-signals.js",
-        "claude-watch-signals.js",
-        "content-chatgpt.js"
+        "chatgpt-history-signals.js",
+        "gemini-history-signals.js",
+        "runtime-contract.js",
+        "claude-body-association.js",
+        "content-watch.js"
       ],
       "run_at": "document_idle"
     },
     {
-      "comment": "Deep-research frame observer (v0.5.7). ChatGPT renders the deep-research progress card in a CROSS-ORIGIN sandboxed iframe (connector_openai_deep_research.web-sandbox.oaiusercontent.com) that the parent-page content script cannot see into — the Stop-research button lives there. This script runs INSIDE such frames (all_frames) and relays ONLY that button's visibility (a boolean, structural — never content) to background.js over a port. Frames that never show the button (canvas/textdocs sandboxes) stay completely silent — the port connects lazily on first sighting.",
       "matches": [
-        "https://*.oaiusercontent.com/*"
+        "https://claude.ai/*"
       ],
       "js": [
-        "content-dr-frame.js"
+        "cowork-watch-signals.js",
+        "cowork-permission-body-signals.js",
+        "code-watch-signals.js",
+        "cowork-watch-main.js",
+        "claude-browser-tool-signals.js",
+        "claude-browser-tool-main.js"
       ],
-      "all_frames": true,
-      "match_about_blank": true,
-      "match_origin_as_fallback": true,
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://claude.ai/*"
+      ],
+      "js": [
+        "runtime-contract.js",
+        "cowork-watch-signals.js",
+        "cowork-permission-body-signals.js",
+        "code-watch-signals.js",
+        "claude-browser-tool-signals.js",
+        "claude-body-association.js",
+        "claude-web-relay.js"
+      ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "gemini-history-signals.js",
+        "gemini-history-main.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": [
+        "chatgpt-history-signals.js",
+        "chatgpt-history-main.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
     }
   ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "action": {
     "default_title": "Orchestra Chat Watch",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   }
 }

@@ -24,7 +24,7 @@
     if (!targetUrl) throw new Error('URL is required');
     const safeUrl = escapeAppleScriptString(targetUrl);
     return [
-      `osascript -e 'set targetURL to "${safeUrl}"'`,
+      `osascript -e ${shellQuote(`set targetURL to "${safeUrl}"`)}`,
       "-e 'tell application \"Google Chrome\"'",
       "-e 'activate'",
       "-e 'set didFind to false'",
@@ -47,7 +47,7 @@
     if (!targetUrl) throw new Error('URL is required');
     const safeUrl = escapeAppleScriptString(targetUrl);
     return [
-      `osascript -e 'set targetURL to "${safeUrl}"'`,
+      `osascript -e ${shellQuote(`set targetURL to "${safeUrl}"`)}`,
       "-e 'tell application \"Google Chrome\"'",
       "-e 'activate'",
       "-e 'set didFind to false'",
@@ -79,11 +79,6 @@
   function buildCursorProjectCommand(source, workspacePath, remoteHost) {
     const path = String(workspacePath || '').trim();
     if (!path) throw new Error('Workspace path is required');
-    if (source === 'ssh') {
-      const host = String(remoteHost || '').trim();
-      if (!host) throw new Error('Remote host is required');
-      return `cursor --remote ssh-remote+${host} ${shellQuote(path)}`;
-    }
     return `open -b ${CURSOR_BUNDLE_ID} ${shellQuote(path)}`;
   }
 
@@ -110,12 +105,13 @@
     if (!folderName) throw new Error('Workspace path is required');
     const titleMatch = escapeAppleScriptString(folderName);
     const openCommand = buildCursorProjectCommand(source, targetPath, remoteHost);
+    const matchTitleScript = `set theWindows to (every window whose title ends with "${titleMatch}")`;
     const raiseScript = [
       'osascript',
       "-e 'tell application \"System Events\"'",
       "-e 'if exists process \"Cursor\" then'",
       "-e 'tell process \"Cursor\"'",
-      `-e 'set theWindows to (every window whose title ends with "${titleMatch}")'`,
+      `-e ${shellQuote(matchTitleScript)}`,
       "-e 'if (count of theWindows) > 0 then'",
       "-e 'perform action \"AXRaise\" of (item 1 of theWindows)'",
       "-e 'return \"raised\"'",
@@ -126,14 +122,6 @@
       "-e 'return \"missing\"'",
     ].join(' ');
     return `[ "$(${raiseScript})" = raised ] || ${openCommand}`;
-  }
-
-  function buildFocusRemoteCursorCommand(remote, projectFolder) {
-    const host = String(remote || '').trim();
-    const folder = String(projectFolder || '').trim();
-    if (!host) throw new Error('Remote is required');
-    if (!folder) throw new Error('Project folder is required');
-    return `cursor --remote ssh-remote+${host} ${shellQuote(folder)}`;
   }
 
   function buildOpenAppCommand(app, targetPath) {
@@ -157,7 +145,7 @@
       7: 26,
       8: 28,
       9: 25,
-      10: 31,
+      10: 29,
     };
     const keyCode = keyCodesByDesktop[desktopNumber];
     if (!keyCode) throw new Error('Desktop must be between 1 and 10');
@@ -197,9 +185,6 @@
   function buildDefaultLaunchCommand(preset, values) {
     if (preset === 'focus_chrome') return buildFocusChromeWebPageCommand(values.url);
     if (preset === 'focus_cursor') return buildCursorFocusCommand('local', values.project_folder);
-    if (preset === 'focus_remote_cursor') {
-      return buildCursorFocusCommand('ssh', values.project_folder, values.remote);
-    }
     if (preset === 'open_app') return buildOpenAppCommand(values.app, values.target_path);
     if (preset === 'open_window') return buildOpenWindowCommand(values.desktop);
     throw new Error('Unknown launch preset');
@@ -213,7 +198,6 @@
     buildChromeOpenOrFocusCommand,
     buildCursorProjectCommand,
     buildCursorFocusCommand,
-    buildFocusRemoteCursorCommand,
     buildOpenAppCommand,
     buildOpenWindowCommand,
     buildObsidianCommand,

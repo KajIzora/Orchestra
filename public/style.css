@@ -18,6 +18,10 @@
   --watching-fg: #1a4a8c;
   --finished-bg: #d6f0e0;
   --finished-fg: #1d7a4c;
+  /* Cancelled = neutral "parked" slate (mixed against pane/text like the context/note pills, so one
+     definition adapts to both light and dark). Reads apart from the green done + coral needs-input. */
+  --cancelled-bg: color-mix(in srgb, var(--color-slate) 18%, var(--bg-pane));
+  --cancelled-fg: color-mix(in srgb, var(--color-slate) 68%, var(--text-primary));
   --focus-bg: #ffe1c2;
   --focus-fg: #9a4e00;
   /* Context pill = Indigo, #NOTE/#PROMPT pills = Amber. Derived from the named palette via the
@@ -163,7 +167,7 @@ textarea:focus {
      --sidebar-w     = the *effective* track width; collapses to 44px when hidden. */
   --sidebar-w-open: 280px;
   --sidebar-w: var(--sidebar-w-open);
-  --col-w: 720px;
+  --col-w: 760px;
   display: grid;
   grid-template-columns: var(--sidebar-w) 1fr;
   height: 100vh;
@@ -723,12 +727,6 @@ textarea:focus {
   white-space: nowrap;
 }
 
-.launch-command-row select.cursor-workspace-remote-select {
-  flex: 1 1 14rem;
-  min-width: 10rem;
-  max-width: 24rem;
-}
-
 .add-launch-command {
   padding: 4px 6px;
   font-size: 12px;
@@ -869,6 +867,42 @@ textarea:focus {
   color: var(--text-secondary);
 }
 
+/* O45: the notice after the background service lost access to files. It sits on top of the reading
+   column, in the column's place and width, and stays until dismissed. */
+.recovery-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--col-w);
+  align-self: flex-start;
+  margin-left: max(0px, calc(50% - var(--col-w) / 2 - var(--sidebar-w) / 2));
+  padding: 10px 14px;
+  border-bottom: 0.5px solid color-mix(in srgb, var(--waiting-fg) 30%, transparent);
+  background: var(--waiting-bg);
+  color: var(--waiting-fg);
+  font-size: 13px;
+}
+
+/* `display: flex` above would override the UA `[hidden]` rule. */
+.recovery-notice[hidden] {
+  display: none;
+}
+
+.recovery-notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* `.ghost-button` is a full-width block elsewhere; here it is sized by its label. */
+.recovery-notice button {
+  flex: 0 0 auto;
+  width: auto;
+  color: inherit;
+}
+
 .project-view {
   display: flex;
   flex-direction: column;
@@ -992,11 +1026,11 @@ textarea:focus {
 
 .task-item.task-progress-hidden .pill-toggle.monitor,
 .task-item.task-progress-hidden .pill-toggle.finished,
+.task-item.task-progress-hidden .pill-toggle.cancelled,
 .task-item.task-progress-hidden .pill-toggle.needsinput,
 .task-item.task-progress-hidden .pill-toggle.waiting,
 .task-item.task-progress-hidden .pill-toggle.watching,
-.task-item.task-progress-hidden .cursor-tracking-badge,
-.task-item.task-progress-hidden .cursor-unlink {
+.task-item.task-progress-hidden .cursor-tracking-badge {
   display: none;
 }
 
@@ -1026,13 +1060,22 @@ textarea:focus {
   box-shadow: inset 3px 0 0 rgba(35, 34, 30, 0.5);
 }
 
+.task-item:focus {
+  outline: none;
+}
+
+.task-item:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+}
+
 @media (prefers-color-scheme: dark) {
   .task-item.task-selected {
     box-shadow: inset 3px 0 0 rgba(255, 255, 255, 0.45);
   }
 }
 
-/* Right-click row menu — a small floating 2-item menu (Hide/Show progress, Delete task). */
+/* Accessible task/pill action menu. */
 .task-context-menu {
   position: fixed;
   z-index: 1000;
@@ -1060,17 +1103,136 @@ textarea:focus {
   white-space: nowrap;
 }
 
-.task-context-menu-item:hover {
+.task-context-menu-item:hover,
+.task-context-menu-item:focus-visible {
   background: var(--hover);
+  outline: none;
 }
 
 .task-context-menu-item.danger {
   color: var(--danger);
 }
 
+/* A disabled item (Auto TODO with no linked agent or tool) names its reason in its label. */
+.task-context-menu-item:disabled {
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: default;
+}
+
+/* T13: batch membership edit mode. The tracking popup closes to reveal the board, and this banner
+   is what replaces it — the mode's only chrome, sitting directly above the list it changes the
+   meaning of. It uses the watching (blue) family because the batch being edited is the subject of a
+   tracking popup, and blue is that popup's colour throughout. */
+.batch-edit-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 0.5px solid color-mix(in srgb, var(--watching-fg) 30%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--watching-bg);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+/* `display: flex` above would override the UA `[hidden]` rule — the same guard the project forms
+   carry (style.css:506). Without it the banner is on screen whenever the mode is off. */
+.batch-edit-banner[hidden] {
+  display: none;
+}
+
+.batch-edit-banner .batch-edit-label {
+  color: var(--watching-fg);
+  font-weight: 600;
+}
+
+.batch-edit-banner .batch-edit-name {
+  font-weight: 650;
+  /* A long batch name must not push Done off the row. */
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The hint is the only part that may be shortened: it takes the leftover width and ellipsizes, so
+   the count and the three actions stay on the banner's one line at any window width. */
+.batch-edit-banner .batch-edit-hint {
+  color: var(--text-secondary);
+  flex: 1 1 80px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* `.ghost-button` is a full-width BLOCK button everywhere else in the app (stacked settings
+   lists), so inside this one-line banner it has to be sized by its own label like its
+   `.primary-button` neighbours — otherwise it eats the row and pushes them off the end. */
+.batch-edit-banner button {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  white-space: nowrap;
+}
+
+.batch-edit-banner .batch-edit-count {
+  margin-left: auto;
+  color: var(--watching-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+/* "Edit batch" is the way back to the OTHER surface building this batch, not an action on the
+   board, so it reads as secondary next to the commit — and the three actions wrap as one group. */
+.batch-edit-banner .batch-edit-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.batch-edit-banner .ghost-button[hidden] {
+  display: none;
+}
+
+/* While the mode is on, every row says what a click will do: a member is already in the batch
+   (click removes it), a blocked row belongs to a DIFFERENT batch (click is refused), and everything
+   else joins. The cursor is the honest part — these rows are buttons for as long as the mode runs. */
+.batch-edit-active .task-item.batch-edit-candidate {
+  cursor: pointer;
+}
+
+.batch-edit-active .task-item.batch-edit-member {
+  box-shadow: inset 3px 0 0 var(--watching-fg);
+}
+
+.batch-edit-active .task-item.batch-edit-blocked {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+/* The subject of the mode — the batch being edited, or (pending) the plain task that is about to
+   become one. Marked, and deliberately not a candidate: it can never be its own member. */
+.batch-edit-active .task-item.batch-item.batch-edit-subject,
+.batch-edit-active .task-item.batch-edit-subject {
+  border-color: color-mix(in srgb, var(--watching-fg) 55%, transparent);
+}
+
+.batch-edit-active .task-item.batch-edit-subject:not(.batch-item) {
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--watching-fg) 55%, transparent);
+}
+
 .task-list {
   list-style: none;
-  margin: 0;
+  /* T8 hit area: cancel the white column's 24px side padding so a row's clickable box reaches the
+     left and right edges of .project-view. The rows put those 24px back as their own padding, so
+     the text column does not move; only the hit area (and the row divider) grows. The negative
+     margin lands exactly on .project-view's border box, so nothing overflows its overflow:hidden. */
+  margin: 0 -24px;
   padding: 0;
   flex: 1;
   overflow-y: auto;
@@ -1084,9 +1246,121 @@ textarea:focus {
   /* The only stacked children are the agent header + the task row; the header owns the gap
      between them via its own margin-bottom, so no column gap here. */
   gap: 0;
-  padding: 9px 6px 8px;
+  /* 30px = the column's 24px (cancelled on .task-list above) + the row's original 6px, so the
+     text column stays exactly where it was while the row itself spans the full white column. */
+  padding: 9px 30px 8px;
   border-bottom: 0.5px solid var(--border);
   position: relative;
+  /* T7: a task row is a click target, not a text passage. Without this a shift-click extends a
+     document text selection across the intervening rows instead of selecting them — the
+     "highlights text instead" report. The editors below opt back in. */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.task-item input,
+.task-item textarea,
+.task-item [contenteditable="true"] {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* A batch parent is a NORMAL task row: a header line above (the same `.task-agent-hdr` shape a
+   tracked task wears, with the batch mark in the platform-logo cell), then the ordinary
+   gutter · note box · pills row. What says "batch" is the header's chevron + mark + "Batch"
+   label and the indented, rail-marked child list under the row. There is deliberately no
+   `.task-item.batch-item` box rule and no status band here: like any other task, the status
+   lives in the pill (and the batch pill is styled exactly like a normal one). */
+
+/* The disclosure control sits at the FAR LEFT of the header, in the drag-spacer column, so the
+   batch mark lands over the checkbox and the name over the task text — the agent header's grid. */
+.batch-toggle {
+  flex: none;
+  width: 14px;
+  min-width: 14px;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1;
+}
+
+/* The batch mark keeps the muted secondary color — it is a kind marker, not a brand. */
+.batch-hdr-logo {
+  color: var(--text-secondary);
+}
+
+/* The header name: hdr-title type, but it takes only the width it needs so the muted "Batch"
+   label sits right after it, and it renames on click. */
+.task-agent-hdr .hdr-title.batch-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  cursor: text;
+}
+
+/* T7: the inline rename editor that replaces the name on click. */
+.batch-title-input {
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 2px 6px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-pane);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+/* T13/D-R4: the count lives INSIDE the status pill, so it takes the pill's own foreground
+   instead of a muted gray of its own — and there is no second copy beside the name. */
+.batch-count {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+/* An empty batch note box stays blank — no placeholder. The text cell keeps a minimum clickable
+   footprint (`.task-text` min-width/min-height + text cursor), so blank is still reachable. */
+
+/* The children hang UNDER the parent row, indented, with a left rail. Now that the parent is no
+   longer a card wrapped around them, the rail is what says "these are batched under that row".
+   `overflow: hidden` is kept from the previous rule as-is — the batch reorder lane owns it.
+   The rail lives on EACH CHILD's border (contiguous rows, so it reads as one line), not on this
+   list — that is what lets a selected child's bar replace its own rail segment below. */
+.batch-children {
+  list-style: none;
+  margin: 7px 0 1px 24px;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+/* A nested child keeps the row's original inset rather than the full-column padding above; the
+   extra left padding is the gap between the rail and the child's own grip column. */
+.batch-child {
+  padding: 7px 6px 6px 12px;
+  border-left: 2px solid color-mix(in srgb, var(--text-muted) 55%, transparent);
+}
+
+/* A selected batch child's selection bar sits ON the rail instead of beside it — the border
+   segment recolors and a 1px inset shadow tops it up to the bar's 3px, so the rail and the bar
+   read as one line instead of a doubled edge. */
+.batch-child.task-selected {
+  border-left-color: rgba(35, 34, 30, 0.5);
+  box-shadow: inset 1px 0 0 rgba(35, 34, 30, 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  .batch-child.task-selected {
+    border-left-color: rgba(255, 255, 255, 0.45);
+    box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.45);
+  }
+}
+
+.batch-child:last-child {
+  border-bottom: 0;
 }
 
 .task-item-main {
@@ -1124,9 +1398,8 @@ textarea:focus {
   position: relative;
   z-index: 2;
 }
-/* The working/status pill with clear × centered below it. × is hover-only and floats
-   (absolute) so it never shifts the pill. Progress is hidden via ⌘-click on the pill;
-   a "show" pill (same size/padding as the other pills) replaces it until clicked. */
+/* The working/status pill keeps a stable layout unit beside the other pills. Clearing and
+   dismissing active states now lives in its right-click/Shift+F10 menu. */
 .monitor-group {
   position: relative;
   display: inline-flex;
@@ -1134,57 +1407,11 @@ textarea:focus {
   justify-content: center;
   flex: 0 0 auto;
 }
-/* The clear × is invisible until the pointer is anywhere over the pill or the × beneath it — the
-   reveal box is the full rectangle from the pill's top-left to the bottom of the ×. */
-.monitor-group .cursor-unlink {
-  opacity: 0;
-  transition: opacity 0.15s;
-}
-.monitor-group:hover .cursor-unlink {
-  opacity: 1;
-}
-/* When a working pill is present: clear × sits just below it, spanning the pill's full width so the
-   whole rectangle under the pill is the reveal/click zone. */
-.monitor-group.has-working .cursor-unlink {
-  position: absolute;
-  white-space: nowrap;
-  top: calc(100% - 1px);
-  left: 0;
-  right: 0;
-  text-align: center;
-}
 
-/* focus / stuck / backlog: a pill with a clear × below it. The × reveals whenever the pointer is
-   anywhere over the pill or the × beneath it (the full rectangle from pill top to × bottom), and
-   the × spans the pill's full width so that whole strip is the reveal/click zone. */
-.pill-group {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex: 0 0 auto;
-}
-.pill-clear {
-  position: absolute;
-  top: calc(100% - 1px);
-  left: 0;
-  right: 0;
-  text-align: center;
-  font-size: 12px;
-  line-height: 1;
-  color: var(--text-muted);
-  padding: 0 4px;
-  opacity: 0;
-  transition: opacity 0.15s;
-  white-space: nowrap;
-}
-.pill-group:hover .pill-clear {
-  opacity: 1;
-}
-.pill-clear:hover {
-  color: var(--danger);
-}
-
-.task-item.done .task-text {
+/* Scoped to the row's OWN main (`> .task-item-main`): a done batch parent is a .task-item whose
+   nested children are also .task-item rows, and an unscoped descendant match would strike and
+   check every child the moment the parent reads done. Each row styles only itself. */
+.task-item.done > .task-item-main .task-text {
   opacity: 0.55;
   text-decoration: line-through;
 }
@@ -1259,7 +1486,7 @@ textarea:focus {
   border-color: var(--text-primary);
 }
 
-.task-item.done .task-check {
+.task-item.done > .task-item-main .task-check {
   background: var(--text-primary);
   border-color: var(--text-primary);
   color: var(--bg-pane);
@@ -1275,7 +1502,7 @@ textarea:focus {
   opacity: 0;
 }
 
-.task-item.done .task-check::after {
+.task-item.done > .task-item-main .task-check::after {
   opacity: 1;
 }
 
@@ -1285,6 +1512,43 @@ textarea:focus {
   white-space: pre-wrap;
   word-break: break-word;
   cursor: text;
+}
+
+/* A blank box (allowed now) has no text to give it a size, so it spans the whole run from the
+   checkbox to the LEFT EDGE of the status pill: that is the click target and where the text
+   cursor shows. The 22px is the gap this cell would otherwise leave before the pill
+   (`.task-item-main` gap 10px + `.task-item-pills` margin-left 12px) — added as width and taken
+   straight back as margin, so the box reaches the pill without moving it. */
+.task-text.task-text-empty {
+  min-width: 70px;
+  min-height: 1.2em;
+  margin-right: -22px;
+}
+
+/* ...unless the row has a header title (markPillsUnderTitle in app.js). Then an empty box has no
+   text for the pills to follow, so the pill cluster starts directly under the title and the box
+   becomes exactly the gap between the checkbox and the pill: still the click target that opens
+   the editor. The row's column gap and the pills' margin are taken out so the box alone sets the
+   pill's offset; `--pill-title-inset` is that offset, measured from the rendered header by
+   alignPillsUnderTitle. Its fallback is the row's own column gap (`.task-item-main`), which is
+   where the header's drag + logo cells already put the title. `overflow: hidden` keeps the empty
+   line's -6px side margin from reaching over the checkbox. The selector is this long on purpose:
+   it has to outrank live-feed.css's live-mode sizing of an empty box, so Live mode never moves the
+   pill. A row with text, or without a header title, never gets the class. */
+.task-item > .task-item-main.pills-under-title {
+  column-gap: 0;
+}
+.task-item > .task-item-main.pills-under-title > .task-text.task-text-rich.task-text-empty {
+  flex: none;
+  width: var(--pill-title-inset, 10px);
+  min-width: 0;
+  max-width: none;
+  margin-right: 0;
+  align-self: stretch;
+  overflow: hidden;
+}
+.task-item > .task-item-main.pills-under-title > .task-item-pills {
+  margin-left: 0;
 }
 
 .task-text-input {
@@ -1321,12 +1585,19 @@ textarea:focus {
 .pill.task-focus {
   background: var(--focus-bg);
   color: var(--focus-fg);
+  transition: background 0.12s ease;
+}
+
+.pill.task-focus:hover,
+.pill.task-focus:active {
+  background: color-mix(in srgb, black 10%, var(--focus-bg));
 }
 
 .pill.monitor,
 .pill.waiting,
 .pill.watching,
 .pill.finished,
+.pill.cancelled,
 .pill.needsinput {
   display: inline-flex;
   align-items: center;
@@ -1336,6 +1607,11 @@ textarea:focus {
 .pill.finished {
   background: var(--finished-bg);
   color: var(--finished-fg);
+}
+
+.pill.cancelled {
+  background: var(--cancelled-bg);
+  color: var(--cancelled-fg);
 }
 
 .pill.needsinput {
@@ -1363,6 +1639,12 @@ textarea:focus {
 .pill.watching {
   background: var(--watching-bg);
   color: var(--watching-fg);
+  transition: background 0.12s ease;
+}
+
+.pill.watching:not(.lf-split-pill):hover,
+.pill.watching:not(.lf-split-pill):active {
+  background: color-mix(in srgb, black 10%, var(--watching-bg));
 }
 
 .pill-icon {
@@ -1390,6 +1672,11 @@ textarea:focus {
 .pill-toggle {
   border: 0.5px solid transparent;
   cursor: pointer;
+}
+
+.pill-toggle:focus-visible {
+  outline: 2px solid -webkit-focus-ring-color;
+  outline-offset: 1px;
 }
 
 .pill-toggle.off {
@@ -1659,6 +1946,34 @@ textarea:focus {
   display: none;
 }
 
+/* P14 — per-instance settings at the top of the Settings tab, above the hook installers. */
+.app-settings-section {
+  margin-bottom: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.app-settings-section .app-setting-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.app-settings-section .hint {
+  margin: 0;
+}
+
+.app-settings-section #setting-cic-panel-text-status:not(:empty) {
+  color: var(--danger);
+  font-size: 12px;
+}
+.auto-context-settings-actions { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+#auto-context-settings select, #auto-context-settings input { width: 100%; box-sizing: border-box; }
+.auto-context-test-result { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+
 .cursor-hook-install-all {
   display: flex;
   flex-direction: column;
@@ -1882,6 +2197,62 @@ textarea:focus {
   color: var(--text-primary);
 }
 
+.process-hidden-form {
+  flex: 0 0 auto;
+  margin-bottom: 10px;
+  padding: 10px;
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
+}
+
+.process-hidden-form[hidden] {
+  display: none;
+}
+
+.process-hidden-form-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) auto auto auto;
+  gap: 7px;
+}
+
+.process-hidden-form input,
+.process-hidden-form select {
+  min-width: 0;
+  padding: 7px 9px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-pane);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+}
+
+.process-hidden-form .primary-button {
+  width: auto;
+}
+
+.process-hidden-form .hint {
+  margin: 7px 0 0;
+  font-size: 11px;
+}
+
+.process-hidden-error {
+  margin: 7px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+@media (max-width: 680px) {
+  .process-hidden-form-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .process-hidden-form-row input {
+    grid-column: 1 / -1;
+  }
+}
+
 .add-title-modal .field-label {
   display: block;
   margin-bottom: 4px;
@@ -1896,6 +2267,24 @@ textarea:focus {
   border-radius: 8px;
   background: var(--bg-pane);
   color: var(--text-primary);
+}
+
+/* The chat title is the one field whose value the user did not type — a watcher fills it with
+   whatever the agent named the conversation, which is routinely longer than the board header can
+   show. So this box wraps and grows to its content (JS sets the height) instead of hiding the tail
+   the way a one-line input does. It stops growing at `max-height` and scrolls from there, so a
+   pathological title can never push Save off the screen. */
+textarea.add-title-text {
+  display: block;
+  resize: none;
+  overflow-y: auto;
+  min-height: 36px;
+  max-height: 30vh;
+  line-height: 1.4;
+  /* `.modal` is a flex column with a max-height, so without this the box is the item that gets
+     squashed to make the rest fit — the height JS just measured would be silently overridden. The
+     modal itself already scrolls (`overflow-y: auto`), so it is the right thing to give way. */
+  flex: none;
 }
 
 /* "Add Header" modal — Platform picker: a row of small square icon toggles (CLI / Desktop /
@@ -1948,6 +2337,11 @@ textarea:focus {
   border-bottom: none;
 }
 
+.cursor-run-list > li.process-row-locked {
+  background: color-mix(in srgb, var(--color-purple) 8%, var(--bg-app));
+  box-shadow: inset 3px 0 0 var(--color-purple);
+}
+
 .cursor-run-row {
   display: block;
   width: 100%;
@@ -1956,6 +2350,65 @@ textarea:focus {
   font-size: 13px;
   color: var(--text-primary);
   border-radius: 0;
+}
+
+.process-freeze-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 10px;
+  border-top: 0.5px solid var(--border);
+  background: color-mix(in srgb, var(--color-purple) 5%, var(--bg-app));
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.process-freeze-actions span {
+  flex: 1 1 auto;
+}
+
+.process-freeze-actions button {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 5px 9px;
+}
+
+.process-hidden-empty {
+  padding: 14px 12px;
+}
+
+.process-hidden-rule {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+
+.process-hidden-rule-description {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.process-hidden-rule-pattern {
+  display: block;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.process-hidden-rule .row-meta {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.process-unhide-button {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 5px 9px;
 }
 
 /* ============================================================= */
@@ -1975,8 +2428,10 @@ textarea:focus {
   border-radius: var(--radius-sm);
 }
 /* First line of the task body = "what's being worked on now". No tint when idle; agent state
-   tints the whole line (this is where the monitor pill aligns). */
+   tints the line (this is where the monitor pill aligns). The tint hugs this line's own text
+   rather than stretching to the widest line in the box; a long line still wraps at the box edge. */
 .task-line-current {
+  width: fit-content;
   padding: 1px 6px;
   margin: -1px -6px 2px;
   border-radius: var(--radius-sm);
@@ -2002,11 +2457,18 @@ textarea:focus {
   justify-content: flex-start;
 }
 
-/* A line that starts with [ ] / [x] lays out as a flex row so the circle centres with the text. */
+/* A line that starts with [ ] / [x] lays out as a flex row. Keep the circle on the first line when
+   the task text wraps; centering the flex items puts it halfway down a multi-line task. */
 .task-line.tl-line-check {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 7px;
+}
+/* The typed leading spaces before a [ ] checkbox, kept at their literal width so the box sits at
+   the indent the editor shows (Tab = 4 spaces, any depth). */
+.tl-check-indent {
+  white-space: pre;
+  flex: none;
 }
 .tl-check {
   width: 15px;
@@ -2017,6 +2479,7 @@ textarea:focus {
   cursor: pointer;
   flex-shrink: 0;
   position: relative;
+  margin-top: 2px;
   padding: 0;
 }
 .tl-check:hover {
@@ -2102,21 +2565,103 @@ textarea:focus {
   padding-bottom: 4px;
   border-bottom: 0.5px solid var(--border);
 }
-.prompt-popover-text {
+.prompt-markdown-editor {
+  position: relative;
   width: 420px;
   min-width: 220px;
   min-height: 84px;
   max-width: 90vw;
   resize: both;
+  overflow: hidden;
   box-sizing: border-box;
-  font: inherit;
-  font-size: 13px;
-  color: inherit;
   background: var(--bg-app);
   border: 0.5px solid var(--border-strong);
   border-radius: var(--radius-sm);
+}
+.prompt-markdown-editor:focus-within {
+  border-color: var(--text-secondary);
+}
+/* U05 — METRIC PARITY, the caret's whole contract.
+ *
+ * The textarea's own glyphs are transparent (see `.prompt-popover-text` below): the only text you
+ * SEE is the `<pre>` overlay, while the only caret you see is the textarea's. So every property
+ * that can move a glyph — the content width, the font, the weight, the slant, the wrap rules —
+ * has to resolve identically in both layers, or the caret and the text drift apart.
+ *
+ * `scrollbar-gutter: stable` is the width half. The textarea scrolls (`overflow: auto`) and the
+ * overlay does not, so on any platform with classic (space-taking) scrollbars the textarea lost
+ * 15px of content width the moment the note outgrew the box, while the overlay kept the full
+ * width — the two layers then wrapped at different points. Measured on the seeded fixture: 507 of
+ * 929 characters drawn away from their caret position, the worst 376.9px to the right and a line
+ * too high. `stable` reserves the same gutter in both layers, in both states, so the wrap point
+ * never moves — including at the moment the box first starts scrolling. Where scrollbars are
+ * overlays (macOS default) it reserves nothing and changes nothing.
+ *
+ * The weight/slant half is below, on the `.md-syntax-*` rules. */
+.prompt-markdown-highlight,
+.prompt-popover-text {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 13px;
+  line-height: normal;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  tab-size: 4;
+  scrollbar-gutter: stable;
   padding: 6px 8px;
+  border: 0;
+}
+.prompt-markdown-highlight {
+  overflow: hidden;
+  pointer-events: none;
+  color: var(--text-primary);
+  background: transparent;
+}
+.prompt-popover-text {
+  resize: none;
+  overflow: auto;
   outline: none;
+  color: transparent;
+  caret-color: var(--text-primary);
+  -webkit-text-fill-color: transparent;
+  background: transparent;
+}
+.prompt-popover-text::placeholder {
+  color: var(--text-muted);
+  -webkit-text-fill-color: var(--text-muted);
+}
+/* U05, the weight/slant half of metric parity (see the shared rule above).
+ *
+ * These spans decorate text the TEXTAREA renders in one uniform font, so they may only change
+ * what does not move a glyph: colour, and decorations drawn over the glyph box. A bolder weight
+ * or a slant widens the advance of every character in the span — the overlay then ran ahead of
+ * the caret the moment a marker was typed (3.1px on the fixture's first line, compounding along
+ * the line and changing the wrap point). Colour alone still tells the syntax apart, which is all
+ * this layer claims to do: "this layer only colours Markdown syntax" (public/app.js). Anything
+ * here that reaches for `font-weight`, `font-style`, `font-family`, `font-size` or
+ * `letter-spacing` puts the caret back out of step. */
+.prompt-markdown-highlight .md-syntax-marker {
+  color: var(--color-purple);
+}
+.prompt-markdown-highlight .md-syntax-strong {
+  color: var(--note-fg);
+}
+.prompt-markdown-highlight .md-syntax-em {
+  color: var(--color-indigo);
+}
+.prompt-markdown-highlight .md-syntax-code {
+  color: var(--color-emerald);
+}
+.prompt-markdown-highlight .md-syntax-link {
+  color: var(--color-blue);
+  text-decoration: underline;
 }
 .prompt-popover-row {
   display: flex;
@@ -2302,6 +2847,13 @@ body.blocker-dragging {
   border-color: var(--color-orange);
   color: #fff;
 }
+/* "Set to done" is a plain action on a task (it completes a watcher), but on a BATCH parent it is
+   the other half of the display override Waiting sets — so there it lights up green while on. */
+#cursor-wait-set-done.active {
+  background: var(--color-emerald);
+  border-color: var(--color-emerald);
+  color: #fff;
+}
 /* "Waiting" glows yellow while the task is a manual wait. */
 #cursor-wait-manual.active {
   background: var(--color-amber);
@@ -2319,6 +2871,18 @@ body.blocker-dragging {
   display: block;
   font-size: 13px;
   color: var(--text-primary);
+}
+
+.cursor-run-row .row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cursor-run-row .row-title-line .row-title {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .cursor-run-row .row-title-short {
@@ -2386,6 +2950,12 @@ body.blocker-dragging {
 }
 
 .cursor-tracking-badge {
+  display: inline-block;
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
@@ -2397,21 +2967,50 @@ body.blocker-dragging {
   flex-shrink: 0;
 }
 
-.cursor-unlink {
-  font-size: 12px;
-  color: var(--text-muted);
-  padding: 0 4px;
-  line-height: 1;
-  flex-shrink: 0;
-}
-
-.cursor-unlink:hover {
-  color: var(--danger);
-}
-
 .cursor-run-row.already-watched {
-  opacity: 0.45;
   cursor: not-allowed;
+  background: color-mix(in srgb, var(--color-blue) 8%, transparent);
+}
+
+.cursor-run-row.already-watched .row-title,
+.cursor-run-row.already-watched .row-meta {
+  opacity: 0.5;
+}
+
+/* T7: the Batch picker moved from a bar at the top of the tracking panel into the modal's bottom
+   actions row, so `.batch-picker-bar` / `.batch-switch` (the bar and the checkbox label) are gone.
+   What is left is the count and the create button, now laid out as members of `.modal-actions`. */
+.batch-picker-count {
+  align-self: center;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.modal-actions .primary-button {
+  width: auto;
+  padding: 6px 10px;
+}
+
+.cursor-run-row.batch-selected {
+  background: color-mix(in srgb, var(--color-purple) 14%, var(--bg-app));
+  box-shadow: inset 3px 0 0 var(--color-purple);
+}
+
+/* The flow's own task, when it joined its own batch as a member (a tracked task cannot be the
+   parent). It is picked and stays picked — clicking it does nothing — so it says so with the
+   cursor rather than pretending to be a toggle. */
+.cursor-run-row.batch-row-locked {
+  cursor: default;
+}
+
+@media (max-width: 520px) {
+  /* A batch row is a plain task row now, so it needs no inset of its own here — only the nested
+     list tightens up. */
+  .batch-children { margin-left: 12px; }
+  .batch-child { padding-left: 8px; }
+  /* The actions row already wraps; give the count its own line there so the toggle and the create
+     button stay side by side. */
+  .batch-picker-count { flex-basis: 100%; text-align: center; }
 }
 
 /* SortableJS helpers */
@@ -2422,6 +3021,54 @@ body.blocker-dragging {
 
 .sortable-chosen {
   background: var(--hover);
+}
+
+/* R-K2 — a dragged row must never slide UNDER another row.
+ *
+ * Every `.task-item` is `position: relative` with no z-index, so the rows are all painted in DOM
+ * order: a row later in the list paints over any earlier row it overlaps. A batch card is an
+ * ordinary row with an OPAQUE background, so while Sortable's 150ms reflow animation slid rows
+ * through each other, a row dragged past a batch vanished behind that card. Lifting only the row
+ * under the cursor is enough, and it disturbs nothing about the batch card's own styling.
+ *
+ * `.task-item-pills` sits at z-index 2 in the same (root) stacking context, so this has to clear
+ * that too — hence the gap rather than a bare `z-index: 1`. */
+.task-item.sortable-chosen,
+.task-item.sortable-ghost,
+.task-item.sortable-drag {
+  z-index: 20;
+}
+
+/* The clone that follows the cursor when Sortable renders the drag itself (touch, and any browser
+ * without native HTML5 drag). Sortable gives it inline `position: fixed`, so the scrolling list
+ * does not clip it — but it inherits nothing about stacking from us, and it has to sit above the
+ * app chrome rather than merely above the other rows. It is a copy of the row, not the row: it
+ * takes no clicks.
+ *
+ * Scoped to `.sortable-fallback` ALONE, and it has to stay that way. `.sortable-drag` reads like a
+ * second name for that clone and is not one — SortableJS puts `dragClass` on the REAL dragged row
+ * precisely when it is NOT rendering the drag itself:
+ *
+ *     !fallback && toggleClass(dragEl, options.dragClass, true);   // Sortable.js, _onDragStart
+ *
+ * i.e. on every browser that HAS native HTML5 drag, which is Chrome, Safari and Electron, which is
+ * everyone here. `pointer-events: none` on the drag SOURCE makes Chrome abandon the gesture the
+ * instant it begins: `dragstart` fires, `dragend` follows immediately, no `dragover` ever lands and
+ * nothing moves — the "dragging by the gripper does nothing at all" regression. The fallback clone
+ * carries BOTH classes, so naming only this one still dresses that clone exactly as before. */
+.sortable-fallback {
+  z-index: 100000;
+  pointer-events: none;
+}
+
+/* The other half of the same report: a nested batch list clips its contents (`overflow: hidden`,
+ * in the batch block above), which cut a row off as it travelled into or out of a batch. Relaxed
+ * ONLY while a drag is in flight — `.task-drag-active` goes on the list in Sortable's onStart and
+ * comes off in onEnd — so the batch card keeps its clipped rounded corners at rest.
+ * NOTE (cross-lane): this is the one rule here that names `.batch-children`. It is state-scoped
+ * and sets nothing but `overflow`, so a batch restyle can still own everything else about it. */
+.task-list.task-drag-active .batch-children {
+  overflow: visible;
 }
 
 /* --- Context note: a "where I left off" page you write for yourself, per task. --- */
@@ -2437,6 +3084,19 @@ body.blocker-dragging {
   color: var(--context-fg);
   border-color: transparent;
 }
+.pill.task-context.out-of-date { opacity: 0.55; }
+.auto-context-section {
+  padding: 12px 14px;
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-sidebar);
+}
+.auto-context-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.auto-context-head label { font-size: 12px; }
+.auto-context-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; margin-top: 8px; }
+.auto-context-text.out-of-date { opacity: 0.55; }
+.auto-context-meta { color: var(--text-muted); font-size: 11px; margin: 8px 0; }
+.auto-context-error { color: var(--danger, #b33); font-size: 12px; margin: 8px 0; }
 
 /* The modal is a touch wider and taller than the default so a note has room to breathe. */
 .context-note-modal {

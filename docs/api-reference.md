@@ -7,36 +7,38 @@ The server listens on `http://127.0.0.1:<port>` (or the host/port you configured
 | Method   | Path                                      | Body                              |
 | -------- | ----------------------------------------- | --------------------------------- |
 | `GET`    | `/api/state`                              | —                                 |
-| `POST`   | `/api/projects`                           | `{ name, workspace_items?, workspace_commands?, launch_command?, launch_commands?, color?, cursor_remote_host?, cursor_remote_projects_root?, cursor_remote? }` |
-| `PATCH`  | `/api/projects/:id`                       | Partial project fields            |
+| `GET`    | `/api/recovery-notice`                    | —; the "file access stopped" notice alone (below) |
+| `POST`   | `/api/recovery-notice/dismiss`            | `{}`; removes the "file access stopped" notice (below) |
+| `POST`   | `/api/projects`                           | `{ name, workspace_items?, workspace_commands?, launch_command?, launch_commands?, color? }` |
+| `PATCH`  | `/api/projects/:id`                       | Partial project fields, including boolean `auto_todo` (the automatic first TODO; a project without it counts as on) |
 | `DELETE` | `/api/projects/:id`                       | —                                 |
 | `POST`   | `/api/projects/reorder`                   | `{ ids: [...] }`                  |
 | `POST`   | `/api/projects/:id/tasks`                 | `{ text, is_agent?, focus_items?, focus_commands? }` |
-| `PATCH`  | `/api/projects/:id/tasks/:taskId`         | Partial task fields, including `focus_items` / `focus_commands` |
+| `PATCH`  | `/api/projects/:id/tasks/:taskId`         | Partial task fields, including `focus_items` / `focus_commands` and boolean `auto_context_off`; `auto_context` is server controlled |
+| `POST`   | `/api/projects/:id/tasks/:taskId/auto-context/regenerate` | `{ viewing?: true }`; refreshes the current turn while auto context is enabled |
+| `POST`   | `/api/projects/:id/tasks/:taskId/auto-context/viewing` | `{ viewing: boolean }`; gives an open context window queue priority |
+| `GET`    | `/api/settings` | —; includes auto context tool availability and last call status |
+| `PUT`    | `/api/settings` | Partial settings, including `auto_context_tool` and `auto_context_model` |
+| `POST`   | `/api/projects/:id/tasks/:taskId/auto-todo` | `{ line_text }` for a bare `[ ]` line (nothing after the box); returns `{ phrase, line, binding_hash }` from the selected auto context tool without writing, or `{ status, error }`: 409 `unavailable`, `unlinked`, `no-evidence`, `watch-changed`, `superseded` (the agent kept working during the call), `task-missing`, `busy`; 502 `timeout`, `setup_error`, `parse_error`, `failed` |
+| `POST`   | `/api/projects/:id/tasks/:taskId/auto-todo/apply` | `{ expected_text, text, binding_hash }`; writes `text` only if it fills one `[ ]` line of the stored `expected_text` under the same watch, else 409 `text-changed` / `watch-changed` |
+| `POST`   | `/api/auto-context/test` | `{}`; queues one sample summary with the selected tool and checks its returned session ID against local pickers after exit |
 | `DELETE` | `/api/projects/:id/tasks/:taskId`         | —                                 |
 | `POST`   | `/api/projects/:id/tasks/reorder`         | `{ ids: [...] }`                  |
 | `POST`   | `/api/projects/:id/tasks/:taskId/focus`   | —                                 |
 | `POST`   | `/api/projects/:id/focus`                 | —                                 |
 | `POST`   | `/api/projects/:id/workspace`             | —                                 |
-| `GET`    | `/api/cursor/runs`                        | — (legacy/debug transcript discovery; not used by the watcher picker) |
-| `GET`    | `/api/projects/:id/cursor-runs`           | — (lists local/remote Cursor hook rows for that project) |
-| `GET`    | `/api/cursor-hooks/config`                | `{ token, apiBase }` for Cursor hook forwarding |
-| `GET`    | `/api/cursor-hooks/status`                | Optional `project_id` query; returns local/remote hook install status |
-| `POST`   | `/api/cursor-hooks/event`                 | Header `X-Cursor-Hook-Token`: Cursor hook event payload |
-| `POST`   | `/api/cursor-hooks/install-local`         | Installs/updates `~/.cursor/hooks.json` + local hook script |
-| `POST`   | `/api/projects/:id/cursor-hooks/install-remote` | Installs/updates remote hook script + hooks config over SSH |
 | `GET`    | `/api/claude-hooks/config`                | `{ token, apiBase }` for Claude hook forwarding |
-| `GET`    | `/api/claude-hooks/status`                | Optional `project_id`; local install flag + remote host list |
+| `GET`    | `/api/claude-hooks/status`                | Optional `project_id`; local install flag |
 | `POST`   | `/api/claude-hooks/install-local`         | Writes Claude hook script and merges into `~/.claude/settings.json` |
-| `POST`   | `/api/projects/:id/claude-hooks/install-remote` | Copies settings + hook script to remote hosts over SSH |
 | `POST`   | `/api/claude-hooks/event`                 | Header `X-Claude-Hook-Token`: Claude Code hook payload |
 | `GET`    | `/api/codex-hooks/config`                 | `{ token, apiBase }` for Codex hook forwarding |
+| `POST`   | `/api/codex-hooks/install-local`          | Writes the Codex hook script, adds Orchestra's hook block to `~/.codex/config.toml`, and reports in `trust` whether Codex trust for the hooks was recorded |
 | `POST`   | `/api/codex-hooks/event`                  | Header `X-Codex-Hook-Token`: Codex hook payload |
-| `GET`    | `/api/gemini-hooks/config`                | `{ token, apiBase }` for Gemini hook forwarding |
-| `POST`   | `/api/gemini-hooks/event`                 | Header `X-Gemini-Hook-Token`: Gemini hook payload |
+| `GET`    | `/api/gemini-hooks/config`                | `{ token, apiBase }` for Antigravity (agy) hook forwarding |
+| `POST`   | `/api/gemini-hooks/install-local`         | Writes the Antigravity (agy) hook script and merges Orchestra's hooks into `~/.gemini/config/hooks.json` |
+| `POST`   | `/api/gemini-hooks/event`                 | Header `X-Gemini-Hook-Token`: Antigravity (agy) hook payload |
 | `GET`    | `/api/processes/local`                    | Query: `include_all?`, `query?` |
 | `GET`    | `/api/projects/:id/processes/local`      | Query: `include_all?`, `query?`; cwd filter from project workspaces |
-| `GET`    | `/api/projects/:id/processes/remote`      | Query: `include_all?`, `query?`; remote cwd filter |
 | `POST`   | `/api/projects/:id/tasks/:taskId/watch-link` | See [Watching and hooks](watching-and-hooks.md) |
 | `POST`   | `/api/projects/:id/tasks/:taskId/watch-unlink` | — clears `watch_tracking` |
 | `GET`    | `/api/browser-chats/config`               | `{ token, apiBase }` for the Chrome extension |
@@ -47,6 +49,24 @@ The server listens on `http://127.0.0.1:<port>` (or the host/port you configured
 
 When `workspace_items` is supplied on project create/update, the server normalizes those rows and regenerates `workspace_commands`. Project `launch_command` / `launch_commands` are legacy compatibility fields; when supplied, they are folded into custom workspace targets unless an equivalent target already exists.
 
-Tasks may include `focus_items` for task-scoped focus actions. The server derives legacy `focus_commands` from those rows for old clients. Tasks may also include `watch_tracking` (cursor, process, notification, or browser_chat), and legacy `cursor_tracking` for compatibility.
+Tasks may include `focus_items` for task-scoped focus actions. The server derives legacy `focus_commands` from those rows for old clients. Tasks may also include `watch_tracking` (`ide_agent` for an agent session, `process`, or `browser_chat`), and the legacy `cursor_tracking` field for compatibility.
 
 Status transitions are enforced server-side: moving a task to `waiting` stamps `waiting_since`; moving to `done` stamps `completed_at`; leaving either clears the stamp. Leaving `waiting` or marking `done` clears watcher tracking.
+
+If the server's background file work stops being carried out (a file check or a `data.json` save still waiting after 20 or 30 seconds), the server saves the board with synchronous file calls and writes `backend-recovery.json` in its data folder. A backend the desktop app started then ends itself and the app starts a fresh one (at most once a minute, three times in ten minutes); any other server keeps serving and saves synchronously until it is restarted. Until the notice is dismissed, `GET /api/state` includes `recovery_notice`: `{ stopped_at, board_saved, restart: "automatic" | "manual", restarted }`, where `restarted` is true for a server started after the stop. Without a notice the field is absent. `GET /api/recovery-notice` serves the same value alone as `{ recovery_notice }` (`null` without a notice); the board asks it every 30 seconds, because it refreshes `/api/state` on its own only while a watch is active. `ORCHESTRA_FILE_ACCESS_WATCHDOG=0` turns the check off.
+
+## Auto context
+
+Auto context is off globally until an installed, supported provider CLI is selected. This release supports Claude Code, Codex, Antigravity CLI and Grok CLI. Default models are `haiku`, `gpt-5.6-luna`, `gemini-3.8-flash-low` and `grok-4.6`, respectively. A saved Antigravity model that is exactly the earlier default, `gemini-3.6-flash-low`, which Antigravity no longer offers, now reads as the current default; any other saved model is kept. Settings and Test can send a bounded task digest to the selected provider for a three-line summary. Antigravity CLI and Grok CLI use prompt guidance and keep their own tool access. Antigravity CLI summaries need agy's global `toolPermission` setting to be `always-proceed`, which lets every agy session run tools without asking; under any other setting, a call that is otherwise valid is refused with a message that says so. The digest may contain the latest user message, task notes, agent updates, reply excerpts and tool or gate details; provider usage may apply. Task records themselves remain local. `GET /api/state` includes `auto_context_enabled`. Each task carries server-written `auto_context` (summary text, source turn/sequence, timestamps, pending state and errors) and a user-set boolean `auto_context_off`. Regenerate queues a current-turn summary, including mid-turn content, and never changes `context_note`.
+
+Auto TODO uses the same selected tool, digest, isolation and queue to write one short action phrase on a bare `[ ]` task-text line (a line with your own words never qualifies): right-click the line, or start watching an agent or process on a task whose text box is empty (the project's `auto_todo` switch, on by default). A process digest holds the command, working folder and recent output. The automatic first TODO waits up to five minutes after a link for the first activity, writes only into a still-empty box under the same watch, and runs once per link. `GET /api/state` includes `auto_todo_available`; each automatic attempt records `auto_todo.first_status` on the task. The phrase is written only if the text is unchanged since the right-click (apart from the editor's own save trimming); without a selected tool, evidence, the same watch or unchanged text, the text is left unchanged. A first TODO pending when the server stops is not resumed; its status becomes `interrupted`.
+
+Test returns `picker_check: "clear_after_exit"` when its exact returned session ID is absent from the post-run local discovery and project pickers. It returns `"unverified"` if the tool supplies no ID or a picker cannot be read. A matching picker row fails the Test. This post-run check does not inspect the picker while the CLI is still running.
+
+Local hook status responses include `summarizer_guard` and `needs_reinstall`; Settings exposes the same checks as `auto_context_hooks`. These fields inspect installed script bytes without changing the hooks. The Antigravity (agy) status `GET /api/gemini-hooks/status` also reports the local script's `script_state`, `script_version` and `script_outdated`, and `script_upgrade`: what the server did for the local install, including `debug_log_env_dumps` when it replaced a script that wrote the hook environment into the hook-debug log. The server replaces an installed agy hook script only when it is exactly one an older Orchestra wrote, the script file only (hooks config, other hooks, edited scripts, symbolic links and the logs are left as they are). It does so for the local script when the server uses the default dev, stable or legacy data folder; set `ORCHESTRA_AGY_HOOK_AUTO_UPGRADE=0` to turn that off, `1` to include the local script for any data folder. Installs create a missing hook-debug log with mode 0600.
+
+<!-- orchestra-release-api-note:start -->
+## Current capabilities and auto context
+
+See the [current capabilities and limits](../README.md#current-capabilities-and-limits), [watching and hooks](watching-and-hooks.md), and [project actions](project-actions.md). Auto context is optional and supports installed Claude Code, Codex, Antigravity CLI, and Grok CLI. `GET /api/state` reports `auto_context_enabled`. `GET /api/settings` reports tool availability and the last call; `PUT /api/settings` selects `auto_context_tool` and `auto_context_model`; `POST /api/auto-context/test` checks the selected tool. A task's `auto_context` is server written, while `auto_context_off` is user set through `PATCH /api/projects/:id/tasks/:taskId`. `POST /api/projects/:id/tasks/:taskId/auto-context/regenerate` refreshes its summary, and `POST /api/projects/:id/tasks/:taskId/auto-context/viewing` marks an open context view for queue priority. These calls may send a bounded task digest to the selected provider.
+<!-- orchestra-release-api-note:end -->

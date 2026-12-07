@@ -12,7 +12,13 @@
     <script src="default_launch_commands.js" defer></script>
     <script src="pixel-bots.js" defer></script>
     <script src="live_feed_derive.js" defer></script>
+    <script src="financial_usage.js" defer></script>
+    <script src="claude_reported_cost.js" defer></script>
+  <script src="claude_local_native_usage.js" defer></script>
     <script src="live_feed_ui.js" defer></script>
+    <script src="process_hide_rules.js" defer></script>
+    <script src="task_interactions.js" defer></script>
+    <script src="auto_todo_text.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -24,7 +30,6 @@
         <div class="launch-preset-grid">
           <button type="button" class="ghost-button" data-launch-preset="focus_chrome">Focus chrome web page</button>
           <button type="button" class="ghost-button" data-launch-preset="focus_cursor">Focus Cursor Project</button>
-          <button type="button" class="ghost-button" data-launch-preset="focus_remote_cursor">Focus Remote Cursor</button>
           <button type="button" class="ghost-button" data-launch-preset="open_app">Open App</button>
           <button type="button" class="ghost-button" data-launch-preset="open_window">Open Window</button>
         </div>
@@ -123,10 +128,10 @@
             role="tabpanel"
             aria-labelledby="cursor-watch-tab"
           >
+            <!-- T7: the Batch control moved OUT of this panel down to the modal's bottom actions
+                 row, where it is a button that turns on like Stuck/Backlog/Focus/Context/Waiting.
+                 Same control, same ids, MOVED — there is deliberately no second one. -->
             <div id="watch-source-choices" class="watch-source-choices">
-              <button type="button" class="ghost-button" data-watch-kind="cursor">
-                <svg class="watch-source-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7z"/><path d="M12 2v10M12 12l9-5M12 12 3 7"/></svg>Cursor
-              </button>
               <button type="button" class="ghost-button" data-watch-kind="openai">
                 <svg class="watch-source-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><ellipse cx="12" cy="12" rx="3.6" ry="8.4"/><ellipse cx="12" cy="12" rx="3.6" ry="8.4" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="3.6" ry="8.4" transform="rotate(120 12 12)"/></svg>ChatGPT
               </button>
@@ -135,6 +140,9 @@
               </button>
               <button type="button" class="ghost-button" data-watch-kind="gemini">
                 <svg class="watch-source-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2c.4 5.2 4.4 9.2 9.6 9.6-5.2.4-9.2 4.4-9.6 9.6-.4-5.2-4.4-9.2-9.6-9.6C7.6 11.2 11.6 7.2 12 2Z"/></svg>Gemini
+              </button>
+              <button type="button" class="ghost-button" data-watch-kind="grok">
+                <svg class="watch-source-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M16.8 5.6 7.2 18.4"/></svg>Grok
               </button>
               <button type="button" class="ghost-button" data-watch-kind="process">
                 <svg class="watch-source-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>Process
@@ -148,6 +156,29 @@
               placeholder="Search command, cwd, pid, tty…"
               hidden
             />
+            <form id="process-hidden-form" class="process-hidden-form" hidden>
+              <div class="process-hidden-form-row">
+                <input
+                  id="process-hidden-pattern"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Command pattern"
+                  placeholder="Command pattern, e.g. *node_modules*"
+                />
+                <select id="process-hidden-match-type" aria-label="Match type">
+                  <option value="exact">Exact</option>
+                  <option value="wildcard">Wildcard</option>
+                  <option value="regex">RegEx</option>
+                </select>
+                <button type="submit" class="primary-button">Add</button>
+              </div>
+              <p class="hint">
+                Rules match the full command line. Wildcards support <code>*</code> and <code>?</code>;
+                RegEx accepts plain expressions or <code>/expression/flags</code>.
+              </p>
+              <p id="process-hidden-error" class="process-hidden-error" role="alert" hidden></p>
+            </form>
             <ul id="cursor-run-list" class="cursor-run-list"></ul>
           </div>
           <div
@@ -157,43 +188,127 @@
             aria-labelledby="cursor-settings-tab"
             hidden
           >
+            <!-- P14: per-instance settings, saved on this Orchestra (dev and the desktop app each
+                 keep their own). Plain wording — this is the only in-app way to turn the Claude in
+                 Chrome panel text feed on; before it, the switch was an env var and a restart. -->
+            <div id="app-settings-section" class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row">
+                <input type="checkbox" id="setting-cic-panel-text" />
+                <span>Show Claude in Chrome panel text in the live feed</span>
+              </label>
+              <p class="hint">
+                Copies prompt previews, replies and tool activity from the linked Claude side panel or
+                its native task history into Orchestra. Native task history can update in the background.
+                Off unless you turn it on.
+              </p>
+              <span id="setting-cic-panel-text-status"></span>
+            </div>
+            <div class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row"><input type="checkbox" id="setting-desktop-cloud-text" />
+                <span>Show cached Claude Cloud conversation text in the live feed</span></label>
+              <p class="hint">Copies available prompts, tool activity and replies from Cowork tasks in the Claude desktop app into Orchestra. Off unless you turn it on.</p>
+            </div>
+            <!-- Vendor requests are opt-in. Each setting takes effect without a restart. -->
+            <div class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row"><input type="checkbox" id="setting-chatgpt-subagent-status" />
+                <span>Ask ChatGPT's server whether a ChatGPT Work sub-agent has finished, and read a finished Chat follow-up</span></label>
+              <p class="hint">When a ChatGPT Work task in the cloud ends its main turn while one of its sub-agents is still
+                running, Orchestra reads the Codex/ChatGPT sign-in on this Mac (~/.codex/auth.json, in memory only) and, with
+                that sign-in, sends chatgpt.com one read-only request each time it checks, naming only the conversation and the
+                sub-agent. It checks each such sub-agent every 15 seconds while it is still running, less often otherwise, and
+                stops when it has finished, or after 6 hours. The task then stays Working until the sub-agent finishes. Off unless you turn it on. While it is off, the
+                task shows Done when its main turn ends, with the sub-agent's state shown as unavailable. When it is on but
+                there is no sign-in or the requests fail, the task falls back to Done the same way. The same box also reads a
+                finished ChatGPT Chat follow-up: when a follow-up turn in a Chat conversation ends and the ChatGPT app has not
+                saved that turn on this Mac yet, Orchestra sends chatgpt.com, with the same sign-in, one read-only request for
+                that conversation, naming only the conversation (one more 30 seconds or more later if the first fails), so the
+                follow-up's model, prompt, tools, notes and reply show when it ends. While the box is off, they show only once
+                the ChatGPT app reloads the conversation by itself, which can take more than half an hour or not happen.</p>
+              <span id="setting-chatgpt-subagent-status-status"></span>
+            </div>
+            <div class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row"><input type="checkbox" id="setting-claude-cowork-background-reads" />
+                <span>Claude Desktop Cowork background reads</span></label>
+              <p class="hint">Lets Orchestra's Chrome extension read your Claude Desktop Cowork sessions from claude.ai, using
+                your Chrome sign-in. Off unless you turn it on.</p>
+              <span id="setting-claude-cowork-background-reads-status"></span>
+            </div>
+            <div class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row"><input type="checkbox" id="setting-claude-account-limits" />
+                <span>Read your Claude usage limits from Anthropic's server</span></label>
+              <p class="hint">While a Claude task on this Mac is on the board, Orchestra reads Claude Code's sign-in on this
+                Mac (the macOS keychain item "Claude Code-credentials" or ~/.claude/.credentials.json, whichever lasts longer)
+                and, with that sign-in, asks api.anthropic.com at most once a minute for your 5-hour and weekly usage. For a
+                Claude Code CLI task it also asks for your organization's prepaid credit balance (the organization
+                Claude Code records in ~/.claude.json). It never refreshes the sign-in or runs a model turn. Off unless you
+                turn it on. While it is off, those tasks show "Claude usage reading is off in Settings" and nothing is read
+                or sent.</p>
+              <span id="setting-claude-account-limits-status"></span>
+            </div>
+            <div class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row"><input type="checkbox" id="setting-grok-account-period" disabled />
+                <span>Read your Grok CLI billing period and credit use</span></label>
+              <p class="hint">For a Grok CLI task on this Mac, Orchestra reads the Grok CLI sign-in from ~/.grok/auth.json.
+                It uses that sign-in to ask cli-chat-proxy.grok.com for your billing dates and how much of your credits you’ve
+                used, at most once a minute. Off unless you turn it on.</p>
+              <span id="setting-grok-account-period-status">Loading…</span>
+            </div>
+            <div class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row"><input type="checkbox" id="setting-grok-cursor-account-period" disabled />
+                <span>Read your Grok CLI billing period through Grok’s Cursor sign-in</span></label>
+              <p class="hint">Grok CLI 2.0.9 and later sign in with a Cursor account and stop renewing the sign-in the box
+                above uses. With this box and the one above ticked, when that sign-in is missing or expired, Orchestra reads
+                the Cursor sign-in Grok saved in ~/.grok/auth.json and uses it to ask api2.cursor.sh for your billing dates and
+                how much of your credits you’ve used, in two of the requests Grok makes, at most once a minute. It never
+                refreshes the sign-in. Off unless you turn it on.</p>
+              <span id="setting-grok-cursor-account-period-status">Loading…</span>
+            </div>
+            <div class="cursor-hook-controls app-settings-section">
+              <label class="app-setting-row"><input type="checkbox" id="setting-agy-cli-account-limits" disabled />
+                <span>Read your Antigravity CLI quota and AI-credit balance</span></label>
+              <p class="hint">For an Antigravity CLI task on this Mac, Orchestra reads the Antigravity CLI sign-in from the
+                macOS keychain or the CLI’s sign-in file. It sends that sign-in, the Antigravity client type and the Google
+                Cloud project ID when available to daily-cloudcode-pa.googleapis.com to check your remaining quota and
+                AI-credit balance, at most once a minute. Off unless you turn it on.</p>
+              <span id="setting-agy-cli-account-limits-status">Loading…</span>
+            </div>
+            <div id="auto-context-settings" class="cursor-hook-controls app-settings-section">
+              <h3>Auto context</h3>
+              <label class="app-setting-row" for="setting-auto-context-tool">Tool</label>
+              <select id="setting-auto-context-tool"><option value="">Off</option></select>
+              <label class="app-setting-row" for="setting-auto-context-model">Model</label>
+              <input id="setting-auto-context-model" type="text" maxlength="80" autocomplete="off" placeholder="Choose a tool first" />
+              <div class="auto-context-settings-actions">
+                <button type="button" class="ghost-button" id="setting-auto-context-test">Test</button>
+                <span id="setting-auto-context-status" role="status"></span>
+              </div>
+              <p id="setting-auto-context-test-result" class="auto-context-test-result" hidden></p>
+              <p id="setting-auto-context-privacy" class="hint">Summaries are off until you choose a tool.</p>
+              <p id="setting-auto-context-cost-history" class="hint" hidden><a href="/private/auto-context-usage" target="_blank" rel="noopener">Cost history</a></p>
+              <p id="setting-auto-context-hooks" class="hint" hidden></p>
+            </div>
             <div id="install-all-hooks-section" class="cursor-hook-install-all">
               <button type="button" class="primary-button" id="install-all-hooks-btn">Install all hooks</button>
-              <p class="hint">Local and remote hooks for Cursor, Claude, Gemini, and Codex.</p>
+              <p class="hint">Local hooks for Claude, Antigravity, and Codex.</p>
               <span id="install-all-hooks-status"></span>
-            </div>
-            <div id="cursor-hook-controls" class="cursor-hook-controls">
-              <button type="button" class="ghost-button" id="install-local-hooks-btn">Install local Cursor hooks</button>
-              <button type="button" class="ghost-button" id="install-remote-hooks-btn">Install remote Cursor hooks</button>
-              <button type="button" class="ghost-button" id="test-hooks-btn">Test hook capture</button>
-              <span id="hook-status-text"></span>
             </div>
             <div id="claude-hook-controls" class="cursor-hook-controls">
               <button type="button" class="ghost-button" id="install-local-claude-hooks-btn">
                 Install local Claude hooks
-              </button>
-              <button type="button" class="ghost-button" id="install-remote-claude-hooks-btn">
-                Install remote Claude hooks
               </button>
               <button type="button" class="ghost-button" id="test-claude-hooks-btn">Test Claude hook capture</button>
               <span id="claude-hook-status-text"></span>
             </div>
             <div id="gemini-hook-controls" class="cursor-hook-controls">
               <button type="button" class="ghost-button" id="install-local-gemini-hooks-btn">
-                Install local Gemini hooks
+                Install local Antigravity hooks
               </button>
-              <button type="button" class="ghost-button" id="install-remote-gemini-hooks-btn">
-                Install remote Gemini hooks
-              </button>
-              <button type="button" class="ghost-button" id="test-gemini-hooks-btn">Test Gemini hook capture</button>
+              <button type="button" class="ghost-button" id="test-gemini-hooks-btn">Test Antigravity hook capture</button>
               <span id="gemini-hook-status-text"></span>
             </div>
             <div id="codex-hook-controls" class="cursor-hook-controls">
               <button type="button" class="ghost-button" id="install-local-codex-hooks-btn">
                 Install local Codex hooks
-              </button>
-              <button type="button" class="ghost-button" id="install-remote-codex-hooks-btn">
-                Install remote Codex hooks
               </button>
               <button type="button" class="ghost-button" id="test-codex-hooks-btn">Test Codex hook capture</button>
               <span id="codex-hook-status-text"></span>
@@ -208,6 +323,15 @@
           <button type="button" id="cursor-wait-add-title" class="ghost-button">Add Header</button>
           <button type="button" id="cursor-wait-set-done" class="ghost-button">Set to done</button>
           <button type="button" id="cursor-wait-manual" class="ghost-button modal-toggle">Waiting</button>
+          <button type="button" id="cursor-remove-archived-watch" class="ghost-button" hidden>Remove archived link</button>
+          <button type="button" id="cursor-batch-switch" class="ghost-button modal-toggle" aria-pressed="false">Batch</button>
+          <span id="cursor-batch-count" class="batch-picker-count" hidden>0 agents selected</span>
+          <button type="button" id="cursor-batch-create" class="primary-button batch-create-action" hidden disabled>Create batch</button>
+          <!-- T13: opened from a batch's status pill, the popup is already in batch mode and the
+               batch already exists, so "Create batch" is replaced by the way INTO membership
+               editing — it closes the popup and reveals the board (the same reveal idiom the
+               modal's Stuck drag uses) with the edit-mode banner on. -->
+          <button type="button" id="cursor-batch-members" class="primary-button batch-create-action" hidden>Choose tasks on the board</button>
           <button type="button" id="cursor-modal-cancel" class="ghost-button">Cancel</button>
         </div>
       </div>
@@ -217,9 +341,13 @@
         <h3 id="add-title-modal-title" class="modal-title">Add Header</h3>
         <p class="modal-hint">Set the header's provider, chat title, platform and location yourself. These get overwritten if you watch an agent.</p>
         <label class="field-label" for="add-title-provider">Provider</label>
-        <input id="add-title-provider" class="add-title-input" type="text" placeholder="e.g. Claude, Cursor, Gemini" />
+        <input id="add-title-provider" class="add-title-input" type="text" placeholder="e.g. Claude, Codex, Gemini" />
         <label class="field-label" for="add-title-text">Chat title</label>
-        <input id="add-title-text" class="add-title-input" type="text" placeholder="Chat title" />
+        <!-- A textarea, not a one-line input: an auto-generated chat title is often far longer than
+             the board header can show (it ellipsizes), and this modal is where you go to read the
+             whole thing. It grows to fit its value and still submits on Enter like the inputs
+             around it — the value stays a single line. -->
+        <textarea id="add-title-text" class="add-title-input add-title-text" rows="1" placeholder="Chat title"></textarea>
         <label class="field-label">Platform</label>
         <div id="add-title-platform" class="platform-picker"></div>
         <label class="field-label" for="add-title-location">Location</label>
@@ -236,7 +364,17 @@
           <h3 id="context-note-modal-title" class="modal-title">Context</h3>
           <span id="context-note-subtitle" class="context-note-subtitle"></span>
         </div>
-        <p class="modal-hint">A page you write for yourself — where you left off, what's next, anything you'd forget when you come back. Markdown supported (#&nbsp;headings, -&nbsp;bullets, **bold**, `code`, [links](url)).</p>
+        <section id="auto-context-section" class="auto-context-section" aria-label="Auto context">
+          <div class="auto-context-head">
+            <strong>Auto context</strong>
+            <label id="auto-context-toggle-label"><input id="auto-context-toggle" type="checkbox" /> Auto</label>
+          </div>
+          <div id="auto-context-text" class="auto-context-text"></div>
+          <div id="auto-context-meta" class="auto-context-meta"></div>
+          <div id="auto-context-error" class="auto-context-error" hidden></div>
+          <button type="button" id="auto-context-regenerate" class="ghost-button">Regenerate</button>
+        </section>
+        <p id="context-note-hint" class="modal-hint">A page you write for yourself — where you left off, what's next, anything you'd forget when you come back. Markdown supported (#&nbsp;headings, -&nbsp;bullets, **bold**, `code`, [links](url)).</p>
         <div id="context-note-view" class="context-note-view"></div>
         <textarea
           id="context-note-textarea"
@@ -293,14 +431,6 @@
           </section>
           <label class="field-label">Task summary</label>
           <textarea name="task_summary" rows="2" placeholder="Overall goal for this project"></textarea>
-          <details class="remote-watch-panel" data-remote-watch-panel>
-            <summary>Remote watch hosts (optional)</summary>
-            <p class="hint">Add one row per SSH host. Each remote Cursor workspace row picks a host below.</p>
-            <div data-cursor-remote-hosts></div>
-            <button type="button" class="ghost-button add-launch-command" data-add-cursor-remote-host>
-              + Add remote watch host
-            </button>
-          </details>
           <details class="remote-watch-panel" data-cursor-workspaces-panel>
             <summary>Workspaces</summary>
             <p class="hint">Limit agent/process results to these workspace paths.</p>
@@ -333,6 +463,12 @@
         </form>
       </aside>
       <section class="pane">
+        <!-- O45: shown after Orchestra's background service lost access to files (GET /api/state
+             recovery_notice) until dismissed. -->
+        <div id="recovery-notice" class="recovery-notice" role="status" hidden>
+          <span id="recovery-notice-text" class="recovery-notice-text"></span>
+          <button type="button" id="recovery-notice-dismiss" class="ghost-button">Dismiss</button>
+        </div>
         <div id="empty-state" class="empty-state">
           <p>No project selected.</p>
           <p class="hint">Create a project to get started.</p>
@@ -364,14 +500,6 @@
             </section>
             <label class="field-label">Task summary</label>
             <textarea name="task_summary" rows="2" placeholder="Overall goal for this project"></textarea>
-            <details class="remote-watch-panel" data-remote-watch-panel>
-              <summary>Remote watch hosts (optional)</summary>
-              <p class="hint">Add one row per SSH host. Each remote Cursor workspace row picks a host below.</p>
-              <div data-cursor-remote-hosts></div>
-              <button type="button" class="ghost-button add-launch-command" data-add-cursor-remote-host>
-                + Add remote watch host
-              </button>
-            </details>
             <details class="remote-watch-panel" data-cursor-workspaces-panel>
               <summary>Workspaces</summary>
               <p class="hint">Limit agent/process results to these workspace paths.</p>
@@ -400,12 +528,36 @@
               <span>Live mode</span>
             </label>
             <p class="hint">Show what tracked agents are doing inline in each task row — the status pill gets a caret that expands the live feed. Off = plain task list. Saved per project.</p>
+            <label class="checkbox-label">
+              <input name="auto_todo" type="checkbox" />
+              <span>Auto TODO</span>
+            </label>
+            <p class="hint">When you start watching an agent or process on a task with an empty text box, write its first <code>[ ]</code> TODO. Needs an Auto Context tool in Settings. Right-click Auto TODO works either way.</p>
             <div class="color-row" role="radiogroup" aria-label="Color"></div>
             <div class="form-actions">
               <button type="submit" class="primary-button">Save</button>
               <button type="button" class="ghost-button" data-cancel>Cancel</button>
             </div>
           </form>
+          <!-- T13: batch membership edit mode. The popup cannot stay open while you click board
+               rows, so it closes into THIS: a persistent banner that says which batch is being
+               edited, what a click does, and how to stop. Nothing on the board moves while it is
+               shown; only what a click MEANS changes. -->
+          <div id="batch-edit-banner" class="batch-edit-banner" role="status" hidden>
+            <span id="batch-edit-label" class="batch-edit-label">Editing batch</span>
+            <strong id="batch-edit-name" class="batch-edit-name"></strong>
+            <span id="batch-edit-hint" class="batch-edit-hint">Click a task to add it · click a member to remove it · drag by ⋮⋮</span>
+            <span id="batch-edit-count" class="batch-edit-count"></span>
+            <!-- The board is one of TWO surfaces building the same batch, so it carries the way
+                 back to the other one: "Edit batch" reopens the picker with every pick intact, and
+                 the commit is the same action the picker's own button runs. The three stay in one
+                 group so a narrow window wraps them together instead of stranding one on its own. -->
+            <span class="batch-edit-actions">
+              <button type="button" id="batch-edit-picker" class="ghost-button" hidden>Edit batch</button>
+              <button type="button" id="batch-edit-create" class="primary-button" hidden disabled>Create batch</button>
+              <button type="button" id="batch-edit-done" class="primary-button">Done</button>
+            </span>
+          </div>
           <ul id="task-list" class="task-list"></ul>
           <footer class="pane-footer">
             <span id="task-summary"></span>

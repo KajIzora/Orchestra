@@ -12,11 +12,42 @@
 
 /* -------------------------------------------------- standard status pill: caret + live timer */
 
-/* A row holding an expanded live-feed card wraps so the card (a full-width flex item) drops UNDER
-   the row while the pill stays inline. Scoped to .live-mode: plain rows are untouched. */
-.task-list.live-mode .task-item-main:has(.task-live-card) {
+/* A live row always wraps, so the card (a full-width flex item) drops UNDER the row while the pill
+   stays inline. This is UNCONDITIONAL by design (T8): it used to be gated on
+   `:has(.task-live-card)`, which meant expanding the card flipped the row from nowrap to wrap — a
+   layout-mode change on the very container that holds the pills, so the state pill jumped the
+   moment you clicked the caret. Holding the wrap state constant is what pins the pill. Same shape
+   as the narrow container rule further down. Scoped to .live-mode: plain rows are untouched. */
+.task-list.live-mode .task-item-main {
   flex-wrap: wrap;
   row-gap: 8px;
+}
+
+/* Belt to the same brace: a zero flex base on the text keeps the row's geometry independent of how
+   long the text is. Without it a long line reserves its full base size under `wrap` and pushes the
+   pills onto a second line — the pill moving again, for a different reason.
+   `max-width: max-content` is what keeps the pill INLINE next to the text instead of parked at the
+   row's right edge: the zero base still governs line collection (so the pill never wraps and never
+   moves when the caret opens the card), but the growth that follows now stops at the text's own
+   natural width. A short task therefore ends where its words end — with the pill right after it —
+   while a long one still grows to fill the row and wraps internally, exactly as plain mode does. */
+.task-list.live-mode .task-item-main > .task-text-rich {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: max-content;
+}
+
+/* ...with one exception, so that toggling Live mode never MOVES a pill. An empty note box (a batch
+   parent's, usually) has no text to size it, so style.css gives `.task-text-empty` a fixed reach
+   from the checkbox to the pill — that run is its click target and where the text cursor shows.
+   The `min-width: 0` above outranks that rule and collapsed the box to nothing, which took the
+   target away AND parked the row's pill 70px left of where plain mode puts it: the last place on
+   the board where the pill sat somewhere else with Live mode on. Hand the box its size back, and
+   keep the number in step with `.task-text.task-text-empty` in style.css. */
+.task-list.live-mode .task-item-main > .task-text-rich.task-text-empty {
+  flex: 0 1 auto;
+  min-width: 70px;
+  max-width: none;
 }
 
 /* The standard monitor pill gets two small additions in live mode: a live timer (working only) and
@@ -252,24 +283,6 @@
   gap: 6px;
 }
 
-/* Card highlight follows the status (working = blue, needs-input = coral, done = green). */
-.task-live-card.lf-state-working,
-.task-live-card.lf-state-idle {
-  background: color-mix(in srgb, var(--color-blue) 8%, var(--bg-pane));
-  border-color: rgba(26, 74, 140, 0.28);
-}
-
-.task-live-card.lf-state-done {
-  background: color-mix(in srgb, var(--color-emerald) 8%, var(--bg-pane));
-  border-color: rgba(29, 122, 76, 0.3);
-}
-
-.task-live-card.lf-coral,
-.task-live-card.lf-state-blocked {
-  background: rgba(224, 106, 90, 0.07);
-  border-color: rgba(224, 106, 90, 0.35);
-}
-
 /* question stack */
 .lf-chips {
   display: flex;
@@ -385,6 +398,10 @@
   color: var(--text-muted);
 }
 
+/* Permission suggestions remain read-only proposals, including in answered history. */
+.lf-permission-rules { margin-top: 6px; }
+.lf-permission-rules-label { font-size: 10.5px; color: var(--text-muted); }
+
 /* permission body */
 .lf-just {
   font-size: 12.5px;
@@ -420,7 +437,7 @@
   scrollbar-gutter: stable;
 }
 
-/* Final assistant Markdown. Kept intentionally compact so a rich handoff still feels like part of
+/* Assistant-message Markdown. Kept intentionally compact so a rich handoff still feels like part of
    the live card rather than a document modal. */
 .lf-markdown {
   white-space: normal;
@@ -779,6 +796,44 @@
   line-height: 1.45;
 }
 
+.lf-prompt-toggle {
+  appearance: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.lf-prompt-toggle:hover .lf-htext {
+  color: var(--text-secondary);
+}
+
+.lf-prompt-toggle:focus-visible {
+  outline: 2px solid var(--color-blue);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+.lf-prompt-toggle-caret {
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.2;
+  transition: transform 0.15s ease;
+}
+
+.lf-prompt-toggle[aria-expanded='true'] .lf-prompt-toggle-caret {
+  transform: rotate(180deg);
+}
+
 .lf-clamp2 {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -835,6 +890,90 @@
   .lf-hchip {
     background: rgba(255, 255, 255, 0.08);
   }
+}
+
+/* A chip of grouped calls is its own disclosure: the chip + a caret, the calls listed under it. */
+.lf-hchip-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.lf-hchip-toggle:hover .lf-hchip {
+  color: var(--text-primary);
+}
+
+.lf-hchip-toggle:focus-visible {
+  outline: 2px solid var(--color-blue);
+  outline-offset: 2px;
+  border-radius: 9px;
+}
+
+.lf-hchip-caret {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  transition: transform 0.15s ease;
+}
+
+.lf-hchip-toggle[aria-expanded='true'] .lf-hchip-caret {
+  transform: rotate(180deg);
+}
+
+.lf-hchip-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 5px 0 0 2px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+
+.lf-hchip-items[hidden] {
+  display: none;
+}
+
+.lf-hchip-item {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+
+/* A gate row keeps the request it served: the justification, then the gated command. */
+.lf-gatebox-just {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+
+.lf-gatebox-cmd {
+  margin-top: 3px;
+  font: 11px ui-monospace, 'SF Mono', Menlo, monospace;
+  color: var(--text-secondary);
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+/* The row's current turn was served cancelled: the generation ends on this marker. */
+.lf-hcancelled {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+}
+
+.lf-hdot-cancelled {
+  background: var(--text-secondary);
 }
 
 .lf-gatebox {
@@ -956,4 +1095,501 @@
     min-width: 0;
     margin-left: 50px;
   }
+}
+
+/* ---------------------------------------------------------------- compact hierarchy redesign */
+
+/* The standard status control is one button with two obvious hit zones: the broad left side keeps
+   opening tracking, while the divided right side opens the feed. */
+.task-list.live-mode .pill.lf-split-pill {
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.lf-pill-body {
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  gap: 4px;
+  padding: 2px 6px;
+  transition: background 0.12s ease;
+}
+
+.lf-pill-caret {
+  align-self: stretch;
+  justify-content: center;
+  width: 24px;
+  min-width: 24px;
+  min-height: 0;
+  margin-left: 0;
+  padding: 0 6px;
+  border-left: 0.5px solid color-mix(in srgb, currentColor 23%, transparent);
+  transition: background 0.12s ease, transform 0.15s ease;
+}
+
+.lf-pill-body:hover,
+.lf-pill-body:active,
+.lf-pill-caret:hover,
+.lf-pill-caret:active {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.lf-pill-caret.open {
+  transform: none;
+}
+
+.lf-pill-caret.open svg {
+  transform: rotate(180deg);
+}
+
+.lf-pill-caret svg {
+  transition: transform 0.15s ease;
+}
+
+.task-live-card {
+  --lf-card-bg: var(--watching-bg);
+  --lf-card-fg: var(--watching-fg);
+  flex-direction: column;
+  gap: 0;
+  max-width: 560px;
+  padding: 0;
+  overflow: hidden;
+  background: var(--lf-card-bg);
+  border-color: color-mix(in srgb, var(--lf-card-fg) 38%, var(--border));
+}
+
+.task-live-card.lf-state-working {
+  --lf-card-bg: var(--watching-bg);
+  --lf-card-fg: var(--watching-fg);
+}
+
+.task-live-card.lf-state-idle {
+  --lf-card-bg: var(--waiting-bg);
+  --lf-card-fg: var(--waiting-fg);
+}
+
+.task-live-card.lf-state-done {
+  --lf-card-bg: var(--finished-bg);
+  --lf-card-fg: var(--finished-fg);
+}
+
+.task-live-card.lf-state-cancelled {
+  --lf-card-bg: var(--cancelled-bg);
+  --lf-card-fg: var(--cancelled-fg);
+}
+
+.task-live-card.lf-state-blocked {
+  --lf-card-bg: var(--needsinput-bg);
+  --lf-card-fg: var(--needsinput-fg);
+}
+
+.task-live-card.lf-state-blocked.lf-gate-question {
+  --lf-card-bg: var(--needsinput-question-bg);
+  --lf-card-fg: var(--needsinput-question-fg);
+}
+
+.task-live-card.lf-state-blocked.lf-gate-permission {
+  --lf-card-bg: var(--needsinput-permission-bg);
+  --lf-card-fg: var(--needsinput-permission-fg);
+}
+
+.lf-primary {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.lf-primary > pixel-bot {
+  align-self: center;
+  justify-self: center;
+  margin-top: 0;
+}
+
+/* U11: with a usage reading the mascot is a real button that opens the usage drop-down. */
+.lf-primary > .lf-bot-btn {
+  align-self: center;
+  justify-self: center;
+  margin-top: 0;
+  padding: 0;
+  line-height: 0;
+  border-radius: 6px;
+}
+
+.lf-bot-btn:hover,
+.lf-bot-btn.open {
+  background: color-mix(in srgb, var(--lf-card-fg) 12%, transparent);
+}
+
+.lf-bot-btn:focus-visible {
+  outline: 2px solid var(--lf-card-fg);
+  outline-offset: 1px;
+}
+
+.lf-usage-panel {
+  width: 100%;
+  padding: 6px 11px 7px 16px;
+  border-top: 0.5px solid var(--border);
+  background: color-mix(in srgb, var(--bg-pane) 44%, transparent);
+}
+
+.lf-usage-line {
+  overflow: hidden;
+  color: var(--text-secondary);
+  font: 9.5px/1.6 ui-monospace, 'SF Mono', Menlo, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-usage-financial,
+.lf-usage-native-query-tokens {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.task-live-card .lf-primary > .lf-body {
+  gap: 0;
+  padding: 10px 11px 9px 0;
+}
+
+.lf-current-line {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.lf-agent-state {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lf-card-fg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lf-card-fg) 12%, transparent);
+}
+
+.lf-agent-state-working {
+  animation: lf-pulse 1.2s ease-in-out infinite;
+}
+
+.lf-agent-state-blocked {
+  background: var(--lf-card-fg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lf-card-fg) 14%, transparent);
+}
+
+.lf-agent-state-done {
+  width: 10px;
+  height: 10px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.lf-agent-state-done::before {
+  content: '✓';
+  position: relative;
+  top: -4px;
+  color: var(--finished-fg);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* Cancelled child = neutral parked slate dot, no pulse (companion to the working/blocked dots). */
+.lf-agent-state-cancelled {
+  background: var(--lf-card-fg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lf-card-fg) 14%, transparent);
+}
+
+.lf-current-activity,
+.lf-subagent-activity {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font: 500 11px ui-monospace, 'SF Mono', Menlo, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-current-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1px 4px;
+  min-width: 0;
+  margin: 3px 0 0 15px;
+  white-space: nowrap;
+}
+
+.lf-current-meta-text,
+.lf-current-meta-sep,
+.lf-current-elapsed,
+.lf-subagents-summary,
+.lf-subagents-btn {
+  color: var(--text-muted);
+  font: 9.5px ui-monospace, 'SF Mono', Menlo, monospace;
+}
+
+.lf-subagents-btn {
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-subagents-btn:hover,
+.lf-history-btn:hover,
+.lf-full-history-btn:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.lf-history-btn {
+  padding: 1px 0 1px 6px;
+  font-size: 9.5px;
+}
+
+.lf-history-controls {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0 0 7px;
+  padding: 7px 0 4px 11px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.lf-history-scope {
+  color: var(--text-muted);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+}
+
+.lf-full-history-btn {
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: 9px;
+}
+
+.task-live-card .lf-history {
+  max-height: min(440px, 55vh);
+  margin: 0 0 0 7px;
+  padding: 4px 0 0 11px;
+  border-top: 0;
+  border-left: 1px solid var(--border-strong);
+}
+
+.task-live-card .lf-timeline {
+  padding-left: 14px;
+}
+
+.task-live-card .lf-timeline::before {
+  left: 2px;
+}
+
+.task-live-card .lf-hrow {
+  margin-bottom: 8px;
+}
+
+.task-live-card .lf-hdot {
+  left: -14px;
+}
+
+.task-live-card .lf-hdot-tool,
+.task-live-card .lf-hdot-chip,
+.task-live-card .lf-hdot-todo {
+  left: -13px;
+}
+
+.lf-hnote {
+  padding: 6px 8px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--bg-pane) 78%, transparent);
+  white-space: normal;
+}
+
+.lf-hnote .lf-md-p,
+.lf-stopbox-text .lf-md-p {
+  margin-bottom: 7px;
+}
+
+.lf-h-note .lf-hdot::before {
+  content: '';
+}
+
+.lf-hdot-note {
+  background: var(--color-blue);
+}
+
+.lf-h-turn {
+  margin: 10px 0 6px;
+}
+
+.lf-hdot-turn {
+  display: none;
+}
+
+.lf-turn-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+}
+
+.lf-turn-label::after {
+  content: '';
+  height: 0.5px;
+  flex: 1;
+  background: var(--border);
+}
+
+.lf-subagent-list {
+  width: 100%;
+  border-top: 0.5px solid var(--border);
+  background: color-mix(in srgb, var(--bg-pane) 44%, transparent);
+}
+
+.lf-subagent-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 7px;
+  padding: 7px 11px 7px 16px;
+  border-bottom: 0.5px solid var(--border);
+}
+
+.lf-subagent-row:last-child {
+  border-bottom: 0;
+}
+
+.lf-subagent-nested {
+  padding-inline-start: 32px;
+}
+
+.lf-subagent-row > .lf-agent-state {
+  justify-self: center;
+  margin-top: 5px;
+}
+
+.lf-subagent-content {
+  min-width: 0;
+}
+
+.lf-subagent-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.lf-subagent-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 9.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-subagent-head .lf-history-btn {
+  margin-left: auto;
+}
+
+.lf-subagent-activity {
+  margin-top: 1px;
+}
+
+.lf-subagent-content > .lf-current-meta-text {
+  display: block;
+  margin-top: 3px;
+}
+
+.lf-subagent-content > .lf-history {
+  margin: 7px 0 0;
+}
+
+@container (max-width: 560px) {
+  .task-list.live-mode .task-live-card {
+    margin-left: 34px;
+  }
+
+  .lf-primary {
+    grid-template-columns: 48px minmax(0, 1fr);
+  }
+
+  .lf-current-line {
+    grid-template-columns: 8px minmax(0, 1fr);
+  }
+
+  .lf-current-line > .lf-history-btn {
+    grid-column: 2;
+    justify-self: start;
+    padding-left: 0;
+  }
+}
+.lf-pill-running,
+.lf-pill-scheduled {
+  padding: 0 7px;
+  border-left: 1px solid currentColor;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.lf-bg-meta {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.lf-bg-command {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.lf-bg-output {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.lf-bg-unconfirmed {
+  background: transparent;
+  border: 1px solid var(--text-muted);
+  animation: none;
+}
+/* Claude Code and Cowork in the browser: each owner's heading over its jobs and wake-ups (Kaj, 2026-11-09 indicator display). */
+.lf-indicator-owner {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 6px 0 2px;
+}
+
+/* Body disclosure is separate from the event-history reconciliation target. */
+.lf-ordinary-content {
+  border-top: 0.5px dashed var(--border-strong);
+  padding-top: 8px;
+  max-height: 250px;
+  overflow: auto;
+  min-width: 0;
+}
+.lf-ordinary-content > summary { cursor: pointer; }
+.lf-ordinary-content .lf-history-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 6px 0 12px;
+}
+
+/* Explicit native-reported time stays readable with its observation qualifier. */
+.lf-native-schedules.lf-native-schedules-reported {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }

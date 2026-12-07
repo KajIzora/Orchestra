@@ -1,0 +1,189 @@
+{
+ "about": "Exact agy hook scripts earlier Orchestra builds rendered; vetted entries retained across consolidated delivery, with additions rendered by scripts/agy_hook_script_history.js from the git history of lib/gemini_hook_script.js, lib/hook_forwarder.js, lib/hook_script_paths.js. The server upgrades an installed script only when its sha256 is listed here (or it is the current script).",
+ "current_version": 8,
+ "scripts": [
+  {
+   "sha256": "f17230c2f138f5ce4bae46071b750f1be20ccf88ee57c8615bf6dd5c0becc019",
+   "version": 1,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "76af77f0c",
+   "first_date": "2026-05-15"
+  },
+  {
+   "sha256": "b2f19a8574a9664d742dcd424082ae7eef863a0995e450b5e99eb4d7cc877512",
+   "version": 1,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "bc06c4262",
+   "first_date": "2026-05-15"
+  },
+  {
+   "sha256": "b711885d995cfa56c84101fc6211a23b8881626c03fb77dd1b9b41714dc3f11a",
+   "version": 1,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "e4f351d73",
+   "first_date": "2026-05-16"
+  },
+  {
+   "sha256": "c405f39d9130a383dac2d370494585841bd5f1950d6acc9b2e970f1da4b8cd0e",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "b997f1250",
+   "first_date": "2026-05-26"
+  },
+  {
+   "sha256": "fbcd9ad55cf089fa942b255dac929896193dbe9f400aeb7bb8bbb702e9d46c8e",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "4ee581f4c",
+   "first_date": "2026-05-26"
+  },
+  {
+   "sha256": "7ee5bff8c7491db9aba0eee82e890ac06f12e5ff7e71e47fc35ac57313d85147",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "8b74c25ae",
+   "first_date": "2026-05-31"
+  },
+  {
+   "sha256": "b87fdf9f332bdd9f87e592017eaab849172dbf6c94ecc72e5e11d5720c927106",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "2b109ecdd",
+   "first_date": "2026-06-04"
+  },
+  {
+   "sha256": "03d3a655841bbf0da6f0cc9caf880e795dd99aca4419722287dda351495b764b",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "916a5f5cb",
+   "first_date": "2026-07-17"
+  },
+  {
+   "sha256": "ff8f24a962dfc76f76e2b390883f53b1034bc90ab132dfc1707b9bc91626a577",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "011c65346",
+   "first_date": "2026-08-25"
+  },
+  {
+   "sha256": "2c47f86b3f50c0ab1f2651820300f084000a6d9d5a389b7df12351ab16d31375",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "f55a08d83",
+   "first_date": "2026-09-27"
+  },
+  {
+   "sha256": "e88caa4415071646bd86897a46858724ca4fe4b9a63890192e1e53df9126c840",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "52cbe8c6a",
+   "first_date": "2026-10-03"
+  },
+  {
+   "sha256": "39c40ef214e0b6316a3a8faed9c792123258c60be0d12f54f00c949d4a5e3c7e",
+   "version": 1,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "f7489af2f",
+   "first_date": "2026-10-09"
+  },
+  {
+   "sha256": "82fc82e84971dad344164498fd760691c78c5e1b82f6d249bce1b6938f394801",
+   "version": 1,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "483ac7403",
+   "first_date": "2026-10-09"
+  },
+  {
+   "sha256": "df4a32eeef8d1eaea1e247cd4f86291189c5193530903d84cd073f24bc08f2bd",
+   "version": 2,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "bd7f67a9b",
+   "first_date": "2026-10-09"
+  },
+  {
+   "sha256": "2b32f07a3628cb92cdcc8ba106ba9cc6c3c9a6eb63ad9f4e828fec7f2e6dbe01",
+   "version": 2,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "5798a071a",
+   "first_date": "2026-10-10"
+  },
+  {
+   "sha256": "41bb795b9db765ede4bd9641aaa9ab2a072a52acaf3d58d927e906c19bbb14aa",
+   "version": 3,
+   "marked": false,
+   "env_dump": false,
+   "first_revision": "8b9abd3bc",
+   "first_date": "2026-10-12"
+  },
+  {
+   "sha256": "771b502c12d45bb6569fca35b3ac94a15dbf78ac111c2005376ee13a7393aa81",
+   "version": 3,
+   "marked": true,
+   "env_dump": false,
+   "first_revision": "57fe1a69d",
+   "first_date": "2026-10-12"
+  },
+  {
+   "sha256": "9ad52edba1d30780e4a7112b0de01b8bf935fdc02b89bbadb19e1bbb6ac69964",
+   "version": 1,
+   "marked": false,
+   "env_dump": true,
+   "first_revision": "4b92b6ac7",
+   "first_date": "2026-10-10"
+  },
+  {
+   "sha256": "d2450efd28f9a7614f5055eef5f03345ad3522f6ffccea9d08f4fb8f78f71b79",
+   "version": 4,
+   "marked": true,
+   "env_dump": false,
+   "first_revision": "ff37706ac",
+   "first_date": "2026-10-12"
+  },
+  {
+   "sha256": "50a9fb9ffdbe81c86863288707a35066b85e287f5df299ef17e29b6898b1073c",
+   "version": 4,
+   "marked": true,
+   "env_dump": false,
+   "first_revision": "6e7072dda",
+   "first_date": "2026-10-13"
+  },
+  {
+   "sha256": "1c4be596ce03e90313995f2562380b2578d6cd9dc87b78ea51b6678dc6fa703f",
+   "version": 5,
+   "marked": true,
+   "env_dump": false,
+   "first_revision": "f11356067",
+   "first_date": "2026-10-13"
+  },
+  {
+   "sha256": "c516e1875232e7111756c00446652858bdeb516113f0571f334295e0a32c1820",
+   "version": 7,
+   "marked": true,
+   "env_dump": false,
+   "first_revision": "58762bf76",
+   "first_date": "2026-10-16"
+  }
+ ],
+ "skipped": [
+  {
+   "revision": "bfe3363a4",
+   "date": "2026-05-31",
+   "reason": "embeds the generating instance's config.json path, so its bytes differ per install"
+  }
+ ]
+}

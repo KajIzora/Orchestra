@@ -1,0 +1,383 @@
+:root {
+  color-scheme: light dark;
+  /* Arrow pointing at the tray icon; --arrow-x is set from the main process via IPC. */
+  --arrow-height: 7px;
+  --arrow-x: 50%;
+  --panel-bg: #f5f4f1;
+  --row-hover: rgba(0, 0, 0, 0.045);
+  --batch-children-bg: rgba(0, 0, 0, 0.028);
+  --button-bg: rgba(255, 255, 255, 0.74);
+  --button-hover: rgba(255, 255, 255, 0.98);
+  --text-primary: #23221e;
+  --text-secondary: #7b776f;
+  --border: rgba(0, 0, 0, 0.1);
+  --needs-input: #e06a5a;
+  --ready-review: #2d9d78;
+  --working: #4a7dc9;
+  --waiting: #d79a2a;
+  --error-bg: rgba(224, 106, 90, 0.13);
+  --error-fg: #9f3f34;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --panel-bg: #252421;
+    --row-hover: rgba(255, 255, 255, 0.055);
+    --batch-children-bg: rgba(255, 255, 255, 0.035);
+    --button-bg: rgba(255, 255, 255, 0.07);
+    --button-hover: rgba(255, 255, 255, 0.12);
+    --text-primary: #ecebe5;
+    --text-secondary: #a8a49a;
+    --border: rgba(255, 255, 255, 0.1);
+    --error-bg: rgba(224, 106, 90, 0.2);
+    --error-fg: #f0a097;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  font-family:
+    -apple-system,
+    BlinkMacSystemFont,
+    "SF Pro Text",
+    system-ui,
+    sans-serif;
+  font-size: 13px;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+}
+
+/*
+ * The notch that points at the menu bar icon: a rotated square whose two upper edges carry the
+ * border. It overlaps the panel's top edge, and its fill hides the slice of panel border beneath
+ * it, so panel and arrow read as one outlined shape.
+ */
+.tray-arrow {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  height: var(--arrow-height);
+}
+
+.tray-arrow::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: var(--arrow-x);
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--border);
+  border-right: none;
+  border-bottom: none;
+  border-top-left-radius: 2px;
+  background: var(--panel-bg);
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.tray-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel-bg);
+}
+
+/* Panel above the anchor (tray at the bottom of the screen): the arrow flips below, pointing down. */
+body[data-placement="above"] .tray-arrow {
+  order: 1;
+}
+
+body[data-placement="above"] .tray-arrow::before {
+  top: auto;
+  bottom: 2px;
+  border: 1px solid var(--border);
+  border-left: none;
+  border-top: none;
+  border-top-left-radius: 0;
+  border-bottom-right-radius: 2px;
+}
+
+.tray-header {
+  display: flex;
+  align-items: center;
+  min-height: 27px;
+  padding: 0 2px 7px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tray-title,
+.project-name,
+.task-title {
+  font-weight: 500;
+}
+
+.project-list {
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.project-group + .project-group {
+  margin-top: 5px;
+}
+
+.project-name {
+  margin: 0;
+  padding: 7px 3px 4px;
+  font-size: 13px;
+  line-height: 16px;
+}
+
+.task-list {
+  display: grid;
+}
+
+.task-row,
+.batch-row {
+  --rail-color: transparent;
+  appearance: none;
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 44px;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 7px 6px 9px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: inset 3px 0 0 var(--rail-color);
+  color: var(--text-primary);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-row:last-child {
+  border-bottom: 0;
+}
+
+.task-row:hover,
+.task-row:focus-visible,
+.batch-row:hover,
+.batch-row:focus-visible {
+  background: var(--row-hover);
+}
+
+.task-row:focus,
+.task-row:focus-visible,
+.batch-row:focus,
+.batch-row:focus-visible {
+  outline: none;
+}
+
+.open-button:focus-visible {
+  outline: 2px solid -webkit-focus-ring-color;
+  outline-offset: -2px;
+}
+
+.task-row:disabled {
+  cursor: progress;
+  opacity: 0.62;
+}
+
+.task-row.attention-needs_input,
+.batch-row.attention-needs_input {
+  --rail-color: var(--needs-input);
+}
+
+.task-row.attention-ready_to_review,
+.batch-row.attention-ready_to_review {
+  --rail-color: var(--ready-review);
+}
+
+.task-row.attention-working,
+.batch-row.attention-working {
+  --rail-color: var(--working);
+}
+
+.task-row.attention-waiting,
+.batch-row.attention-waiting {
+  --rail-color: var(--waiting);
+}
+
+/* Batch grouping level: a status row that discloses the individual tasks in the batch. */
+.batch-group:last-child > .batch-row:not(.expanded) {
+  border-bottom: 0;
+}
+
+.batch-disclosure {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: var(--text-secondary);
+}
+
+.batch-disclosure svg {
+  width: 14px;
+  height: 14px;
+  transition: transform 120ms ease;
+}
+
+.batch-row.expanded .batch-disclosure svg {
+  transform: rotate(90deg);
+}
+
+.batch-status {
+  color: var(--text-secondary);
+}
+
+/* A batch whose status the user set on the PARENT (Waiting / Done from the board's popup) is
+ * showing THEIR word, not a roll-up of the children, and carries no fraction. Italic is the whole
+ * cue — the rail already borrows the colour that status has everywhere else. */
+.batch-group[data-batch-override] .batch-status {
+  font-style: italic;
+}
+
+.batch-children {
+  border-bottom: 1px solid var(--border);
+  background: var(--batch-children-bg);
+}
+
+.batch-group:last-child > .batch-children {
+  border-bottom: 0;
+}
+
+.batch-children .task-row {
+  padding-left: 26px;
+}
+
+.batch-children .task-row:last-child {
+  border-bottom: 0;
+}
+
+.provider-mark {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: var(--text-primary);
+}
+
+.provider-mark svg {
+  width: 16px;
+  height: 16px;
+}
+
+.task-copy {
+  min-width: 0;
+}
+
+.task-title,
+.task-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-title {
+  line-height: 17px;
+}
+
+.task-line {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tray-error,
+.tray-empty {
+  margin: 0;
+  padding: 9px 7px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tray-error {
+  color: var(--error-fg);
+  background: var(--error-bg);
+}
+
+.tray-empty {
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.tray-footer {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.open-button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-primary);
+  background: var(--button-bg);
+  cursor: pointer;
+}
+
+.open-button:hover {
+  background: var(--button-hover);
+}
+
+.open-button svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+[hidden] {
+  display: none !important;
+}
+.task-background,
+.task-live-meta,
+.task-financial {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+.task-background { color: var(--text-primary); }
+.has-running-background .task-background { font-weight: 600; }

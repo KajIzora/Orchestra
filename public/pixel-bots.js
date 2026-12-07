@@ -170,6 +170,7 @@
     if (!this._canvas) {
       this._canvas = document.createElement('canvas');
       this._canvas.style.display = 'block';
+      this._canvas.style.imageRendering = 'pixelated';
       this.appendChild(this._canvas);
       this.style.display = 'inline-block';
       this.style.lineHeight = '0';
@@ -195,11 +196,16 @@
   };
 
   PixelBot.prototype._resize = function () {
-    var s = this._s();
-    this._canvas.width = GRID_W * s;
-    this._canvas.height = GRID_H * s;
-    this._canvas.style.width = GRID_W * s + 'px';
-    this._canvas.style.height = GRID_H * s + 'px';
+    var cssScale = this._s();
+    var pixelRatio = Number(window.devicePixelRatio) || 1;
+    // Keep every logical sprite pixel aligned to a whole backing-store pixel. The CSS footprint
+    // remains controlled by `scale`, while Retina displays get enough source pixels to avoid the
+    // browser enlarging a low-resolution canvas and softening its edges.
+    this._backingScale = Math.max(1, Math.round(cssScale * pixelRatio));
+    this._canvas.width = GRID_W * this._backingScale;
+    this._canvas.height = GRID_H * this._backingScale;
+    this._canvas.style.width = GRID_W * cssScale + 'px';
+    this._canvas.style.height = GRID_H * cssScale + 'px';
   };
 
   PixelBot.prototype._s = function () {
@@ -210,8 +216,9 @@
   PixelBot.prototype._draw = function () {
     var canvas = this._canvas;
     if (!canvas) return;
-    var s = this._s();
+    var s = this._backingScale || this._s();
     var ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     var provider = this.getAttribute('provider') || 'claude';

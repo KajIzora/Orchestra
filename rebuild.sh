@@ -2,7 +2,35 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APPLICATIONS_APP="/Applications/Orchestra.app"
+APPLICATIONS_DIR="/Applications"
+# The only destination override is an isolated test fixture, never an arbitrary
+# app path. Resolve symlinks before accepting it; TMPDIR cannot widen this guard.
+if [[ -n "${ORCHESTRA_REBUILD_TEST_APPLICATIONS_DIR:-}" ]]; then
+  if [[ "${ORCHESTRA_TEST_MODE:-}" != 1 ]]; then
+    echo "Test install destination requires ORCHESTRA_TEST_MODE=1" >&2
+    exit 1
+  fi
+  APPLICATIONS_DIR="$(node - "$ORCHESTRA_REBUILD_TEST_APPLICATIONS_DIR" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const target = fs.realpathSync(process.argv[2]);
+const temp = fs.realpathSync('/tmp');
+const parent = path.dirname(target);
+if (path.basename(target) !== 'Applications' || path.dirname(parent) !== temp ||
+    !/^orchestra-rebuild-test-[A-Za-z0-9]+$/.test(path.basename(parent))) {
+  throw new Error('Test install destination must be an isolated /tmp/orchestra-rebuild-test-*/Applications directory');
+}
+process.stdout.write(target);
+NODE
+)"
+fi
+APPLICATIONS_APP="$APPLICATIONS_DIR/Orchestra.app"
+INSTALL_DIR=""
+STAGED_APP=""
+STAGED_ID=""
+INSTALL_COMMITTED=false
+INSTALL_LOCK="$APPLICATIONS_DIR/.Orchestra-install.lock"
+INSTALL_LOCK_HELD=false
 SOURCE_ICON="$ROOT_DIR/assets/orchestra_app_icon.png"
 BUILD_ICON="$ROOT_DIR/build/icon.icns"
 SIGN_APP=false
@@ -12,7 +40,7 @@ usage() {
   echo "Usage: $0 [--sign] [--install-applications]" >&2
   echo "  Default: rebuild icons and leave Orchestra.app under dist/ (does not touch /Applications)." >&2
   echo "  HOST=0.0.0.0 $0: bake HOST into the rebuilt desktop app." >&2
-  echo "  --install-applications: replace $APPLICATIONS_APP and remove the dist/ build folder afterward." >&2
+  echo "  --install-applications: build first, install $APPLICATIONS_APP, and retain its previous bundle for rollback." >&2
   exit 1
 }
 
@@ -33,6 +61,12 @@ for arg in "$@"; do
   esac
 done
 
+if [[ "$INSTALL_TO_APPLICATIONS" == true && "${ORCHESTRA_TEST_MODE:-}" == 1 &&
+      -z "${ORCHESTRA_REBUILD_TEST_APPLICATIONS_DIR:-}" ]]; then
+  echo "Test mode refuses installation without an isolated test destination." >&2
+  exit 1
+fi
+
 cd "$ROOT_DIR"
 
 echo "Regenerating menu bar tray (template PNG + @2x) from SVG and desktop .icns from PNG..."
@@ -43,7 +77,46 @@ fi
 
 mkdir -p "$ROOT_DIR/build"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+bundle_id() {
+  node -e 'const fs=require("node:fs"); try { const s=fs.lstatSync(process.argv[1]); process.stdout.write(`${s.dev}:${s.ino}`); } catch(e) { if(e.code!=="ENOENT") throw e; }' "$1"
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [[ -n "$INSTALL_DIR" && "$INSTALL_COMMITTED" != true ]]; then
+    # A signal can land immediately after either rename. Identify our staged
+    # bundle by inode so rollback never moves a different app placed there.
+    if [[ -n "$STAGED_ID" && "$(bundle_id "$APPLICATIONS_APP")" == "$STAGED_ID" ]]; then
+      if ! mv "$APPLICATIONS_APP" "$STAGED_APP"; then
+        echo "Could not withdraw interrupted install; preserving $INSTALL_DIR" >&2
+        status=1
+      fi
+    fi
+    if [[ -e "$INSTALL_DIR/previous.app" ]]; then
+      if [[ ! -e "$APPLICATIONS_APP" && ! -L "$APPLICATIONS_APP" ]] && mv "$INSTALL_DIR/previous.app" "$APPLICATIONS_APP"; then
+        echo "Restored previous app at $APPLICATIONS_APP" >&2
+      else
+        echo "Previous app preserved at $INSTALL_DIR/previous.app; restore it after resolving the occupied destination." >&2
+        status=1
+      fi
+    fi
+    # Never erase the only remaining previous bundle after failed recovery.
+    if [[ ! -e "$INSTALL_DIR/previous.app" ]]; then
+      rm -rf "$INSTALL_DIR"
+    fi
+  elif [[ -n "$INSTALL_DIR" && ! -e "$INSTALL_DIR/previous.app" ]]; then
+    rmdir "$INSTALL_DIR" || true
+  fi
+  if [[ "$INSTALL_LOCK_HELD" == true ]]; then rmdir "$INSTALL_LOCK" || true; fi
+  rm -rf "$TMP_DIR"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 ICONSET="$TMP_DIR/icon.iconset"
 mkdir "$ICONSET"
 
@@ -79,11 +152,6 @@ iconutil -c icns "$ICONSET" -o "$BUILD_ICON"
 
 echo "Removing dist/..."
 rm -rf "$ROOT_DIR/dist"
-
-if [[ "$INSTALL_TO_APPLICATIONS" == true ]]; then
-  echo "Removing installed app at $APPLICATIONS_APP..."
-  rm -rf "$APPLICATIONS_APP"
-fi
 
 if [[ "$SIGN_APP" == true ]]; then
   # Sign with a STABLE identity so macOS keeps its TCC grants (Accessibility / Automation)
@@ -124,12 +192,45 @@ if [[ ! -d "$BUILT_APP_PATH" ]]; then
 fi
 
 if [[ "$INSTALL_TO_APPLICATIONS" == true ]]; then
-  BUILT_APP_DIR="$(dirname "$BUILT_APP_PATH")"
-  echo "Moving $BUILT_APP_PATH to $APPLICATIONS_APP..."
-  mv "$BUILT_APP_PATH" "$APPLICATIONS_APP"
-  echo "Removing build output folder $BUILT_APP_DIR..."
-  rm -rf "$BUILT_APP_DIR"
+  # Copy the complete bundle onto the destination filesystem BEFORE moving the
+  # installed app. Both publication and rollback then use same-filesystem renames.
+  if [[ -L "$APPLICATIONS_APP" || ( -e "$APPLICATIONS_APP" && ! -d "$APPLICATIONS_APP" ) ]]; then
+    echo "Refusing non-directory or symlink install target: $APPLICATIONS_APP" >&2
+    exit 1
+  fi
+  if ! mkdir "$INSTALL_LOCK"; then
+    echo "Another install or interrupted install owns $INSTALL_LOCK; inspect it before retrying." >&2
+    exit 1
+  fi
+  INSTALL_LOCK_HELD=true
+  INSTALL_DIR="$(mktemp -d "$APPLICATIONS_DIR/.Orchestra-install.XXXXXX")"
+  STAGED_APP="$INSTALL_DIR/Orchestra.app"
+  echo "Staging install in $INSTALL_DIR (previous bundle will be retained here)."
+  ditto "$BUILT_APP_PATH" "$STAGED_APP"
+  if [[ ! -f "$STAGED_APP/Contents/Info.plist" || ! -x "$STAGED_APP/Contents/MacOS/Orchestra" ||
+        ( ! -f "$STAGED_APP/Contents/Resources/app.asar" && ! -d "$STAGED_APP/Contents/Resources/app" ) ]]; then
+    echo "Refusing incomplete staged app: $STAGED_APP" >&2
+    exit 1
+  fi
+  STAGED_ID="$(bundle_id "$STAGED_APP")"
+  if [[ -d "$APPLICATIONS_APP" ]]; then
+    mv "$APPLICATIONS_APP" "$INSTALL_DIR/previous.app"
+  fi
+  if [[ -e "$APPLICATIONS_APP" || -L "$APPLICATIONS_APP" ]]; then
+    echo "Install destination changed during staging; refusing publication." >&2
+    exit 1
+  fi
+  mv "$STAGED_APP" "$APPLICATIONS_APP"
+  if [[ "$(bundle_id "$APPLICATIONS_APP")" != "$STAGED_ID" ]]; then
+    echo "Install publication did not reach the expected destination." >&2
+    exit 1
+  fi
+  INSTALL_COMMITTED=true
   echo "Done. Installed $APPLICATIONS_APP"
+  if [[ -d "$INSTALL_DIR/previous.app" ]]; then
+    echo "Previous app retained for rollback: $INSTALL_DIR/previous.app"
+  fi
+  echo "Build retained at $BUILT_APP_PATH"
 else
   echo "Done. Built app: $BUILT_APP_PATH"
   echo "Open it from dist/ or run: ./rebuild.sh --install-applications"

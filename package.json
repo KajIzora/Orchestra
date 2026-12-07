@@ -2,10 +2,10 @@
   "name": "orchestra",
   "version": "1.0.0",
   "private": true,
-  "description": "Orchestra — local-only macOS task tracker for parallel agent workflows.",
+  "description": "Orchestra \u2014 local-only macOS task tracker for parallel agent workflows.",
   "main": "electron/main.cjs",
   "scripts": {
-    "start": "node server.js",
+    "start": "node \"$(pwd -P)/server.js\"",
     "desktop:dev": "electron .",
     "desktop:build": "node electron/write-runtime-env.cjs && electron-builder --mac",
     "desktop:pack": "node electron/write-runtime-env.cjs && electron-builder --mac --dir"
@@ -35,11 +35,19 @@
       "assets/**/*",
       "build/runtime-env.json",
       "server.js",
+      "scripts/claude_usage.js",
+      "scripts/claude-context-source.js",
       "lib/**/*",
       "public/**/*",
       "extensions/chat-watch/**/*",
       "package.json"
     ],
-    "asar": true
+    "extraResources": [
+      "scripts/ax_dump.swift"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "scripts/claude-context-source.js"
+    ]
   }
 }

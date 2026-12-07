@@ -1,1455 +1,1493 @@
-const STORAGE_KEYS = {
+'use strict';
+
+importScripts(
+  'chatgpt-history-signals.js', 'gemini-history-signals.js', 'gemini-usage-bridge.js',
+  'design-child-wire.js',
+  'design-child-authority.js',
+  'runtime-contract.js',
+  'cowork-watch-signals.js', 'cowork-permission-body-signals.js',
+  'code-watch-signals.js',
+  'claude-browser-tool-signals.js',
+  'claude-body-association.js'
+);
+
+const runtime = globalThis.OrchestraChatWatchRuntime;
+const grokHistorySignals=globalThis.__orchestraGrokHistorySignals;
+const chatgptHistorySignals=globalThis.__orchestraChatGptHistorySignals;
+const geminiHistorySignals=globalThis.__orchestraGeminiHistorySignals;
+const coworkSignals = globalThis.__orchestraCoworkWatchSignals;
+const designChildWire=globalThis.OrchestraDesignChildWire,designChildAuthority=globalThis.OrchestraDesignChildAuthority;
+const claudeToolSignals = globalThis.__orchestraClaudeBrowserToolSignals;
+const claudeBodyAssociation = globalThis.OrchestraClaudeBodyAssociation;
+const STORAGE_KEYS = Object.freeze({
   apiBase: 'taskAppChatWatchApiBase',
-  token: 'taskAppChatWatchToken',
-};
-
-const DEFAULT_PORTS = [47823, 47824, 47825, 47826, 47827, 47828, 47829, 47830];
-const CONFIG_FETCH_TIMEOUT_MS = 1500;
-
-/** @type {Map<number, { lastGenerating: boolean, lastConversationId: string }>} */
-const tabGenerationState = new Map();
-// ChatGPT deep-research quiescence backstop state (see the chatgptResearchFilter block below).
-// Declared up here so syncKeepAlive (called at module init) can see it without a TDZ error.
-/** @type {Map<number, { lastActivityMs: number, conversationId: string, armed: boolean }>} */
-const drBackstopByTab = new Map();
-function anyDrBackstopArmed() {
-  for (const e of drBackstopByTab.values()) if (e.armed) return true;
-  return false;
+  credential: 'taskAppChatWatchToken',
+  publicStatus: 'taskAppChatWatchPublicStatus',
+});
+const DEFAULT_PORTS = Object.freeze([
+  47823,
+  47824,
+  47825,
+  47826,
+  47827,
+  47828,
+  47829,
+  47830,
+  47831,
+  47832,
+  47833,
+  47834,
+  47835,
+  48063,
+]);
+const PROVIDER_TAB_PATTERNS = Object.freeze([
+  'https://chatgpt.com/*',
+  'https://chat.openai.com/*',
+  'https://claude.ai/*',
+  'https://gemini.google.com/*',
+]);
+const REQUEST_TIMEOUT_MS = 1800;
+// A Claude web observation can carry a whole task history (Claude Code: up to 500 events), so
+// Orchestra gets longer to answer it.
+const CLAUDE_WEB_TIMEOUT_MS = 10000;
+// The claude.ai page scripts, in manifest order. They run in the page itself (the MAIN world).
+const CLAUDE_WEB_PAGE_FILES = Object.freeze([
+  'cowork-watch-signals.js',
+  'code-watch-signals.js',
+  'cowork-watch-main.js',
+  'claude-browser-tool-signals.js',
+  'claude-browser-tool-main.js',
+]);
+// The claude.ai relay and the signal modules it checks observations with (isolated world).
+const CLAUDE_WEB_RELAY_FILES = Object.freeze([
+  'runtime-contract.js',
+  'cowork-watch-signals.js',
+  'code-watch-signals.js',
+  'claude-browser-tool-signals.js',
+  'claude-body-association.js',
+  'claude-web-relay.js',
+]);
+const tabStates = new Map();
+// ChatGPT reports are ordered at receipt, even when an older consent or tab read finishes late.
+// A tab's terminal cleanup shares its POST lane, so an in-flight snapshot cannot restore its row.
+const chatGptReports = new Map();
+const chatGptTabPosts = new Map();
+const closedTabs = new Set();
+// Only a successfully served snapshot can be used for a worker-originated consent clear.
+// Session storage keeps that exact state available when Chrome suspends the page or worker.
+const chatGptServedEffort = new Map();
+const CHAT_GPT_SERVED_PREFIX = 'chatWatchServedEffort:';
+function servedEffortKey(tabId) { return `${CHAT_GPT_SERVED_PREFIX}${tabId}`; }
+function effortRoute(provider, url) {
+  return provider === 'chatgpt' ? runtime.chatGptConversationRoute(url)
+    : provider === 'claude' ? runtime.claudeConversationRoute(url) : null;
 }
-// Live Stop-research button visibility per tab, from the in-frame observer port (v0.5.10). This is
-// the PRIMARY chatgpt deep-research truth: the report renders in the SAME conversation turn as the
-// intro (turn numbers never advance — observed live on a completed research page), so no parent-DOM
-// structure can tell "research running" from "research finished"; only the button inside the
-// cross-origin card iframe can.
-const drFrameButtonVisibleByTab = new Map();
-// Conversations whose research WE recently completed (fast complete or backstop). A completed
-// research page keeps its card iframe visible indefinitely, so a snapshot-side card arm would
-// re-arm right after every completion and cycle arm→complete forever (observed live, ~4.5min
-// period). Snapshot arms are suppressed during this cooldown; the port and sustained-network arms
-// are exempt (real new-research evidence).
-const drRecentlyCompletedByCid = new Map();
-const DR_REARM_COOLDOWN_MS = 600000;
-function drRecentlyCompleted(conversationId) {
-  if (!conversationId) return false;
-  const at = drRecentlyCompletedByCid.get(conversationId);
-  if (!at) return false;
-  if (Date.now() - at > DR_REARM_COOLDOWN_MS) { drRecentlyCompletedByCid.delete(conversationId); return false; }
-  return true;
+function sameEffortRoute(provider, left, right) {
+  const a = effortRoute(provider, left), b = effortRoute(provider, right);
+  return Boolean(a && b && a.conversationId === b.conversationId
+    && new URL(a.url).origin === new URL(b.url).origin);
 }
-
-// Persisted set of tab ids with a generation IN FLIGHT (chrome.storage.session — survives an MV3
-// worker restart, cleared on browser close). It exists so the worker stays alive THROUGH a turn even
-// when the page makes no requests for a while: claude streams one long /completion with ~50s of no
-// other traffic, which otherwise lets the worker idle out at ~30s and drop the in-memory generation
-// state that handleClaudeStreamComplete needs — so the backgrounded turn never clears. Keeping the
-// worker warm (syncKeepAlive consults this) means that state survives and the completion handler fires.
-const GEN_INFLIGHT_KEY = 'chatWatchGenInFlight';
-async function setGenInFlight(tabId, on) {
-  if (!tabId) return;
+async function forgetChatGptEffort(tabId) {
+  chatGptServedEffort.delete(tabId);
+  try { await chrome.storage.session.remove(servedEffortKey(tabId)); } catch (_) {}
+}
+async function rememberChatGptSnapshot(body) {
+  const tabId = body.tab_id;
+  if (body.effort) {
+    const copy = { ...body };
+    chatGptServedEffort.set(tabId, copy);
+    try { await chrome.storage.session.set({ [servedEffortKey(tabId)]: copy }); } catch (_) {}
+  } else {
+    await forgetChatGptEffort(tabId);
+  }
+}
+async function queueChatGptTabPost(tabId, send) {
+  const previous = chatGptTabPosts.get(tabId);
+  let release;
+  const completed = new Promise(resolve => { release = resolve; });
+  chatGptTabPosts.set(tabId, completed);
+  if (previous) await previous;
   try {
-    const cur = (await chrome.storage.session.get(GEN_INFLIGHT_KEY))[GEN_INFLIGHT_KEY] || {};
-    if (on) cur[tabId] = 1; else delete cur[tabId];
-    await chrome.storage.session.set({ [GEN_INFLIGHT_KEY]: cur });
-  } catch (_) { /* session storage unavailable — keepalive falls back to debug/DR-armed only */ }
+    return await send(Boolean(previous));
+  } finally {
+    release();
+    if (chatGptTabPosts.get(tabId) === completed) chatGptTabPosts.delete(tabId);
+  }
 }
-async function anyGenInFlight() {
-  try {
-    const cur = (await chrome.storage.session.get(GEN_INFLIGHT_KEY))[GEN_INFLIGHT_KEY] || {};
-    return Object.keys(cur).length > 0;
-  } catch (_) { return false; }
+function postCurrentChatGptSnapshot(tabId, isCurrent, send) {
+  return queueChatGptTabPost(tabId, waited => isCurrent()
+    ? send(waited) : { superseded: true });
 }
-/** @type {Promise<{ apiBase: string, token: string } | null> | null} */
-let credentialsInFlight = null;
+// Only admitted Cowork reports own a tab. Persist the owner across MV3 worker suspension.
+const coworkReports = new Map();
+const COWORK_ADMITTED_PREFIX = 'chatWatchCoworkAdmitted:';
+function coworkAdmittedKey(tabId) { return `${COWORK_ADMITTED_PREFIX}${tabId}`; }
+async function admittedCowork(tabId) {
+  if (coworkReports.has(tabId)) return coworkReports.get(tabId);
+  try { return (await chrome.storage.session.get(coworkAdmittedKey(tabId)))[coworkAdmittedKey(tabId)]; }
+  catch (_) { return null; }
+}
+async function rememberCowork(tabId, sessionId) {
+  const owner = { sessionId };
+  coworkReports.set(tabId, owner);
+  try { await chrome.storage.session.set({ [coworkAdmittedKey(tabId)]: owner }); } catch (_) {}
+}
+async function forgetCowork(tabId) {
+  coworkReports.delete(tabId);
+  try { await chrome.storage.session.remove(coworkAdmittedKey(tabId)); } catch (_) {}
+}
+// The existing saved address is the selected instance, even while its token is stale or absent.
+// Keep it through outages and worker restarts; only an explicit storage edit resets selection.
+let selectedApiBase = '';
+let cachedCredentials = null;
+let credentialLoad = null;
+let currentStatus = runtime.defaultStatus();
 
-async function fetchWithTimeout(url, timeoutMs) {
+const CONSENT_KEYS = [runtime.STREAM_BODY_KEY, runtime.SEND_METADATA_KEY];
+const consentObservations = new Map();
+let consentOrder = 0;
+let designBodyConsentEpoch = 0;
+let designMetadataConsentEpoch = 0;
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (changes[runtime.STREAM_BODY_KEY]) designBodyConsentEpoch++;
+  if (changes[runtime.SEND_METADATA_KEY]) designMetadataConsentEpoch++;
+  for (const key of CONSENT_KEYS) {
+    if (changes[key]) consentObservations.set(key, { order: ++consentOrder, value: changes[key].newValue === true });
+  }
+  if (changes[runtime.SEND_METADATA_KEY]?.newValue !== true
+      && changes[runtime.SEND_METADATA_KEY]) {
+    for (const report of chatGptReports.values()) report.effortRevoked = true;
+    clearServedChatGptEffort().catch(() => {});
+  }
+});
+
+async function clearServedChatGptEffort() {
+  // Reserve known tabs immediately behind their older snapshot POSTs. An older report held at
+  // consent or credentials cannot publish after this revocation.
+  const known = new Set([...chatGptReports.keys(), ...chatGptServedEffort.keys()]);
+  const reserve = tabId => {
+    queueChatGptTabPost(tabId, async () => {
+      if (closedTabs.has(tabId)) return;
+      let served = chatGptServedEffort.get(tabId);
+      if (!served) {
+        try { served = (await chrome.storage.session.get(servedEffortKey(tabId)))[servedEffortKey(tabId)]; }
+        catch (_) { return; }
+      }
+      if (!served?.effort || served.tab_id !== tabId
+          || !['chatgpt', 'claude'].includes(served.provider)) return;
+      const route = effortRoute(served.provider, await currentTabUrl(tabId));
+      if (!route || !sameEffortRoute(served.provider, route.url, served.url) || closedTabs.has(tabId)) return;
+      const { effort, url, ...structural } = served;
+      const delivery = await deliver('/api/browser-chats/snapshot', structural,
+        { clearChatGptIdentity: { tabId, provider: served.provider,
+          conversationId: served.conversation_id, url: served.url } });
+      if (delivery.ok) await rememberChatGptSnapshot(structural);
+    }).catch(() => {});
+  };
+  for (const tabId of known) reserve(tabId);
+  // A storage change can wake a torn-down MV3 worker with no in-memory reports.
+  let stored;
+  try { stored = await chrome.storage.session.get(null); } catch (_) { return; }
+  for (const key of Object.keys(stored || {})) {
+    if (!key.startsWith(CHAT_GPT_SERVED_PREFIX)) continue;
+    const tabId = Number(key.slice(CHAT_GPT_SERVED_PREFIX.length));
+    const newerReport = chatGptReports.get(tabId);
+    if (Number.isInteger(tabId) && tabId > 0 && !known.has(tabId)
+        && !chatGptServedEffort.has(tabId)
+        && !(newerReport && !newerReport.effortRevoked
+          && consentObservations.get(runtime.SEND_METADATA_KEY)?.value === true)) reserve(tabId);
+  }
+}
+
+// A pending read cannot replace a newer observation of either key (a notification or another
+// completed read). Resolve synchronously at the caller's use site, with no await before fetch.
+// A failed read denies only keys for which no newer observation has arrived.
+function beginConsentRead(keys = CONSENT_KEYS) {
+  const order = ++consentOrder;
+  const pending = (async () => {
+    try { return await chrome.storage.local.get(keys); } catch (_) { return {}; }
+  })();
+  return { pending, resolve(stored) {
+    const result = {};
+    for (const key of keys) {
+      if (!consentObservations.has(key) || consentObservations.get(key).order <= order) {
+        consentObservations.set(key, { order, value: stored?.[key] === true });
+      }
+      result[key] = consentObservations.get(key).value;
+    }
+    return result;
+  } };
+}
+
+function localApiBase(value) {
+  let url;
+  try {
+    url = new URL(String(value || ''));
+  } catch (_) {
+    return '';
+  }
+  if (url.protocol !== 'http:') return '';
+  if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') return '';
+  return url.origin;
+}
+
+// `options.signal` lets a caller abandon a request it no longer owns; the timeout still applies.
+async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const { signal: ownerSignal, ...requestOptions } = options || {};
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  if (ownerSignal) {
+    if (ownerSignal.aborted) abort();
+    else ownerSignal.addEventListener('abort', abort, { once: true });
+  }
+  const timer = setTimeout(abort, timeoutMs);
   try {
-    return await fetch(url, { signal: controller.signal });
+    return await fetch(url, { ...requestOptions, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+    if (ownerSignal) ownerSignal.removeEventListener('abort', abort);
   }
 }
 
-let cachedCreds = null;
-
-async function loadCredentials() {
-  if (cachedCreds) return cachedCreds;
-  if (credentialsInFlight) return credentialsInFlight;
-  credentialsInFlight = (async () => {
-    const stored = await chrome.storage.local.get([STORAGE_KEYS.apiBase, STORAGE_KEYS.token]);
-    if (stored[STORAGE_KEYS.apiBase] && stored[STORAGE_KEYS.token]) {
-      cachedCreds = { apiBase: stored[STORAGE_KEYS.apiBase], token: stored[STORAGE_KEYS.token] };
-      return cachedCreds;
+async function discoverCredentials() {
+  const candidates = selectedApiBase ? [selectedApiBase] : DEFAULT_PORTS.map((port) => `http://127.0.0.1:${port}`);
+  for (const apiBase of candidates) {
+    try {
+      const response = await fetchWithTimeout(`${apiBase}/api/browser-chats/config`, { redirect: 'error' });
+      if (!response.ok) continue;
+      const data = await response.json();
+      const credential = data && typeof data.token === 'string' ? data.token : '';
+      if (!credential) continue;
+      // The queried origin owns this token. A config's apiBase cannot change the selection.
+      selectedApiBase = apiBase;
+      const result = { apiBase, credential };
+      await chrome.storage.local.set({
+        [STORAGE_KEYS.apiBase]: apiBase,
+        [STORAGE_KEYS.credential]: credential,
+      });
+      return result;
+    } catch (_) {
+      // Never fail over after selecting an instance, including a failed persistence attempt.
+      if (selectedApiBase) return null;
     }
-    for (const port of DEFAULT_PORTS) {
-      const base = `http://127.0.0.1:${port}`;
+  }
+  return null;
+}
+
+async function loadCredentials(failedCredentials = null) {
+  // All callers share discovery/refresh. A late failure using an older credential must not
+  // invalidate a newer refresh, even if the server returned the same token string again.
+  if (credentialLoad) return credentialLoad;
+  if (cachedCredentials && cachedCredentials !== failedCredentials) return cachedCredentials;
+  credentialLoad = (async () => {
+    if (!selectedApiBase) {
+      let stored;
       try {
-        const res = await fetchWithTimeout(`${base}/api/browser-chats/config`, CONFIG_FETCH_TIMEOUT_MS);
-        if (!res.ok) continue;
-        const data = await res.json();
-        if (data && data.token) {
-          const apiBase = (data.apiBase || base).replace(/\/$/, '');
-          const creds = { apiBase, token: data.token };
-          await chrome.storage.local.set({
-            [STORAGE_KEYS.apiBase]: apiBase,
-            [STORAGE_KEYS.token]: data.token,
-          });
-          cachedCreds = creds;
-          return creds;
-        }
-      } catch (err) {
-        // Keep failures visible in worker DevTools for debugging.
-        console.debug('[chat-watch] config probe failed', base, err && err.name ? err.name : err);
-        /* try next port */
+        stored = await chrome.storage.local.get([STORAGE_KEYS.apiBase, STORAGE_KEYS.credential]);
+      } catch (_) {
+        // An unreadable selection is not permission to discover a different instance.
+        return null;
+      }
+      const apiBase = localApiBase(stored[STORAGE_KEYS.apiBase]);
+      if (stored[STORAGE_KEYS.apiBase] != null && !apiBase) return null;
+      selectedApiBase = apiBase;
+      const credential = typeof stored[STORAGE_KEYS.credential] === 'string'
+        ? stored[STORAGE_KEYS.credential]
+        : '';
+      if (apiBase && credential) {
+        cachedCredentials = { apiBase, credential };
+        return cachedCredentials;
       }
     }
-    return null;
+    // Once selected, refresh from that server instead of reloading a stale saved token.
+    cachedCredentials = null;
+    cachedCredentials = await discoverCredentials();
+    return cachedCredentials;
   })();
   try {
-    return await credentialsInFlight;
+    return await credentialLoad;
   } finally {
-    credentialsInFlight = null;
+    credentialLoad = null;
   }
 }
 
-async function postJson(apiBase, path, body, token) {
-  try {
-    const res = await fetch(`${apiBase}${path}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Browser-Chat-Token': token,
-      },
-      body: JSON.stringify(body),
-    });
-    return res.ok;
-  } catch (err) {
-    console.debug('[chat-watch] post failed', `${apiBase}${path}`, err && err.name ? err.name : err);
-    return false;
-  }
+async function currentMetadataAuthority(tabId, payload) {
+  let current;try { current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_METADATA_SOURCE'},{frameId:0},value=>{try{resolve(chrome.runtime.lastError?null:value);}catch(_){resolve(null);}})); } catch(_){return null;}
+  if(!current||typeof current.metadata_consent!=='boolean'||!/^[A-Za-z0-9_-]{8,100}:(0|[1-9]\d{0,15})$/.test(current.metadata_source_epoch||''))return null;
+  if(claudeToolSignals.pageId(current.page_url)!==payload.conversation_id)return null;
+  if(!current.metadata_consent)return {...payload,metadata_consent:false,source_available:false,event_kind:'source_loss',limits:[]};
+  if(payload.metadata_source_epoch!==current.metadata_source_epoch)return null;
+  return payload;
 }
 
-function conversationIdFromProviderUrl(provider, rawUrl) {
-  try {
-    const url = new URL(String(rawUrl || ''));
-    const path = url.pathname || '';
-    if (provider === 'chatgpt') {
-      const match = path.match(/\/c\/([^/?#]+)/i);
-      return match ? match[1].toLowerCase() : '';
-    }
-    if (provider === 'claude') {
-      const chatMatch = path.match(/\/chat\/([^/?#]+)/i);
-      if (chatMatch) return chatMatch[1].toLowerCase();
-      const apiMatch = path.match(/\/chat_conversations\/([^/]+)\/(?:completion|stop_response)/i);
-      return apiMatch ? apiMatch[1].toLowerCase() : '';
-    }
-    if (provider === 'gemini') {
-      const pathMatch = path.match(/\/app\/([^/?#]+)/i);
-      if (pathMatch) return pathMatch[1].toLowerCase();
-      const sourcePath = url.searchParams.get('source-path') || '';
-      const sourceMatch = sourcePath.match(/\/app\/([^/?#]+)/i);
-      return sourceMatch ? sourceMatch[1].toLowerCase() : '';
-    }
-  } catch (_) {
-    /* ignore */
-  }
-  return '';
-}
-
-function isGeminiCancelRequestUrl(rawUrl) {
-  try {
-    const url = new URL(String(rawUrl || ''));
-    return url.hostname === 'gemini.google.com'
-      && /\/BardChatUi\/data\/batchexecute$/i.test(url.pathname)
-      && url.searchParams.get('rpcids') === 'NkpXw';
-  } catch (_) {
-    return false;
-  }
-}
-
-async function conversationIdForCancel(provider, tabId, requestUrl) {
-  const fromRequest = conversationIdFromProviderUrl(provider, requestUrl);
-  if (fromRequest) return fromRequest;
-  const state = tabGenerationState.get(tabId);
-  if (state && state.lastConversationId) return state.lastConversationId;
-  const tabInfo = await getTabInfo(tabId);
-  return conversationIdFromProviderUrl(provider, tabInfo && tabInfo.url);
-}
-
-async function postBrowserChatCancel(provider, details) {
-  if (!details || details.method !== 'POST') return;
-  const tabId = details.tabId;
-  if (!Number.isInteger(tabId) || tabId <= 0) return;
-  const state = tabGenerationState.get(tabId);
-  if (provider === 'gemini' && (!state || !state.lastGenerating)) return;
-  const conversationId = await conversationIdForCancel(provider, tabId, details.url);
-  if (!conversationId) return;
-
-  if (state) {
-    state.lastGenerating = false;
-    if (!state.lastConversationId) state.lastConversationId = conversationId;
-    tabGenerationState.set(tabId, state);
-  }
-  if (provider === 'chatgpt') clearChatgptDrBackstop(tabId);
-  await setGenInFlight(tabId, false);
-  syncKeepAlive().catch(() => {});
-
-  const creds = await loadCredentials();
-  if (!creds) return;
-  await postJson(
-    creds.apiBase,
-    '/api/browser-chats/cancel',
-    { provider, conversation_id: conversationId },
-    creds.token
-  );
-}
-
-chrome.runtime.onInstalled.addListener(() => {
-  loadCredentials().catch(() => {});
-  syncOpenTabsWithServer().catch(() => {});
-});
-
-chrome.runtime.onStartup.addListener(() => {
-  loadCredentials().catch(() => {});
-  syncKeepAlive().catch(() => {});
-  syncOpenTabsWithServer().catch(() => {});
-});
-
-// Reconcile the server's browser-chat store with the tabs that actually exist. A provider tab
-// closed while this MV3 worker was asleep never fires tabs.onRemoved here, so its /tab-closed
-// post is lost and the server keeps a phantom "generating" item (and picker row) forever
-// (findings §3.7). On worker start, send the full open provider-tab list; the server prunes the
-// rest. Best-effort — a failure just leaves the stale item until the next worker start.
-async function syncOpenTabsWithServer() {
-  const creds = await loadCredentials();
-  if (!creds) return;
-  const tabs = await new Promise((resolve) => {
-    chrome.tabs.query({
-      url: [
-        'https://chatgpt.com/*', 'https://chat.openai.com/*',
-        'https://claude.ai/*', 'https://gemini.google.com/*',
-      ],
-    }, (list) => { try { void chrome.runtime.lastError; } catch (_) {} resolve(list || []); });
-  });
-  const tabIds = tabs.map((t) => t && t.id).filter((id) => Number.isInteger(id));
-  await postJson(creds.apiBase, '/api/browser-chats/tabs-sync', { tab_ids: tabIds }, creds.token);
-}
-
-// ── Service-worker keepalive (MV3) ──────────────────────────────────────────
-// An MV3 service worker is torn down after ~30s with no events. During a FOREGROUND generation the
-// content script pushes DOM snapshots every ~700ms, which keeps the worker awake — but on a
-// BACKGROUNDED tab the DOM observer goes quiet, the worker idles out at ~30s, and then it stops
-// forwarding EVERYTHING: snapshots, stream signals, AND the webRequest probe-logs / completion edges
-// that don't otherwise depend on the tab being visible. That silent worker death (not the page
-// itself) is what makes a backgrounded run look like "the site stopped talking". While debug logging
-// is on (capture/test mode) we keep the worker warm two ways: a 30s alarm (the external waker that
-// revives a sleeping worker) plus a 20s self-ping (keeps it from reaching the idle threshold while
-// already awake). Gated on the debug flag so a normal user's worker still sleeps when truly idle.
-const KEEPALIVE_ALARM = 'chatwatch-keepalive';
-let keepAliveTimer = null;
-
-function pingKeepAlive() {
-  // Any trivial async API call counts as worker activity and resets the idle timer.
-  try { chrome.runtime.getPlatformInfo(() => {}); } catch (_) { /* ignore */ }
-}
-
-// Is the TEST-ONLY auto-driver flag on? Read at module scope (the driver IIFE keeps its own copy) so
-// the keepalive can stay warm during a driver wave even with NO provider tabs open. Without this the
-// MV3 worker idles out at ~30s and the drive/open poll loops stop — so an AUTO-OPEN wave (which begins
-// with zero tabs, hence no snapshot traffic to keep the worker awake) would hang forever waiting for
-// the open queue to drain.
-function isDriverFlagOn() {
-  return new Promise((resolve) => {
-    try {
-      chrome.storage.local.get(['taskAppChatWatchDriver'], (stored) => {
-        try { void chrome.runtime.lastError; } catch (_) {}
-        resolve(!!(stored && stored.taskAppChatWatchDriver));
-      });
-    } catch (_) { resolve(false); }
-  });
-}
-
-async function syncKeepAlive() {
-  // Keep the worker warm while ANY of: debug logging on (capture/test mode), a deep-research
-  // quiescence backstop armed (so its quiet-window check fires in production with debug off), the
-  // auto-driver flag on (so a driver wave's poll loops survive even before any tab exists), OR a
-  // generation is in flight (so a quiet streaming turn — e.g. claude — can't idle the worker out and
-  // drop the state its completion handler needs).
-  const on = (await isDebugLoggingEnabled()) || anyDrBackstopArmed() || (await isDriverFlagOn()) || (await anyGenInFlight());
-  if (on) {
-    try { await chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 }); } catch (_) { /* ignore */ }
-    if (keepAliveTimer == null) keepAliveTimer = setInterval(pingKeepAlive, 20000);
+// Only internal worker cleanup can bypass content epochs, and it never carries bodies.
+async function workerStructuralSnapshot(payload, options) {
+  const live = await currentTabUrl(payload.tab_id);
+  if (!live || closedTabs.has(payload.tab_id)) return null;
+  const identity = options.clearChatGptIdentity;
+  if (identity) {
+    const route = effortRoute(identity.provider, live);
+    if (identity.tabId !== payload.tab_id || identity.provider !== payload.provider
+      || identity.conversationId !== payload.conversation_id || !route
+      || route.conversationId !== identity.conversationId
+      || !sameEffortRoute(identity.provider, live, identity.url)) return null;
   } else {
-    try { await chrome.alarms.clear(KEEPALIVE_ALARM); } catch (_) { /* ignore */ }
-    if (keepAliveTimer != null) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
+    if (live !== options.clearChatRowRoute || isChatPage(live)
+      || !['code','design','cowork'].includes(runtime.claudeWebSurfaceFromUrl(live))
+      || payload.provider !== 'claude' || payload.conversation_id) return null;
   }
+  const out = {};
+  for (const key of ['tab_id','provider','extension_version','conversation_id','chat_visible',
+    'generating','needs_input','latest_turn','completion_turn','failure_signal','failure_reason',
+    'last_message_role','completion_signal','cancel_signal'])
+    if (Object.hasOwn(payload,key)) out[key] = payload[key];
+  return { ...out, title: '', body_consent: false };
 }
 
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== KEEPALIVE_ALARM) return;
-  // Re-arm the self-ping (a torn-down worker loses its setInterval) and verify the flag is still on.
-  if (keepAliveTimer == null) keepAliveTimer = setInterval(pingKeepAlive, 20000);
-  pingKeepAlive();
-  // The DR backstop's quiet-window check rides on this alarm (the only timer guaranteed to fire after
-  // the worker has been idle through the research's quiet tail).
-  checkChatgptDrQuiescence().catch(() => {});
-  syncKeepAlive().catch(() => {});
-});
+async function currentDesignChildAuthority(tabId,payload) {
+  let current;try{current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_DESIGN_CHILD_SOURCE',request_id:payload.request_id},{frameId:0},value=>{try{resolve(chrome.runtime.lastError?null:value);}catch(_){resolve(null);}}));}catch(_){return null;}
+  return designChildAuthority?.gate(payload,current,{tab:true});
+}
+function stripDesignChildPermissions(payload,body,metadata){return designChildWire?.normalize({...payload,
+  stream_optin:payload.stream_optin===true && body,metadata_enabled:payload.metadata_enabled===true && metadata},{tab:true});}
+async function currentDesignMetadataAuthority(tabId,payload) {
+  let current;try{current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_METADATA_SOURCE'},{frameId:0},value=>{try{resolve(chrome.runtime.lastError?null:value);}catch(_){resolve(null);}}));}catch(_){current=null;}
+  const allowed=designProjectFromPage(current?.page_url)===payload.project_id && current.metadata_consent===true
+    && current.metadata_source_epoch===payload.metadata_source_epoch && /^[A-Za-z0-9_-]{8,100}:(0|[1-9]\d{0,15})$/.test(payload.metadata_source_epoch||'');
+  if(allowed)return payload;
+  const withheld={...payload,metadata_consent:false,model_metadata_enabled:false,model_metadata_available:false,
+    observations:payload.observations.map(({model_selector,...observation})=>observation)};
+  if(current)return withheld;
+  // An unanswered read (no receiver: the page reloading or gone) states nothing about the page's metadata
+  // consent. Stating "off" at the observation's revision made the server keep that withdrawal for the
+  // revision (lib/browser_chat.js registerMetadataConsent), so it ignored the page's later "on" at it and
+  // Design metadata stayed masked until the page's next revision. Unlike a Code observation, a Design
+  // observation is not published again (its native actions would be lost), so it still goes out, without
+  // any metadata value or statement: the server withholds metadata until the page's next answered one.
+  const{metadata_consent,metadata_source_epoch,...unstated}=withheld;
+  return unstated;
+}
 
-// React to the debug or driver flag flipping at runtime so keepalive turns on/off without a reload.
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && (changes.taskAppChatWatchDebug || changes.taskAppChatWatchDriver)) {
-    syncKeepAlive().catch(() => {});
+const chatgptHistoryRetired=new Set();let chatgptHistoryRetirementSaturated=false;
+const chatgptHistoryRequestKey=p=>JSON.stringify([p.tab_id,p.conversation_id,p.source_epoch,p.body_source_epoch,p.request_id,p.request_sequence,p.generation_sequence,p.request_started_at]);
+function rememberChatGptHistoryWithdrawal(p){if(p.event_kind!=='source_loss')return;
+ const key=chatgptHistoryRequestKey(p);if(chatgptHistoryRetired.has(key))return;if(chatgptHistoryRetired.size>=2000){chatgptHistoryRetirementSaturated=true;return;}chatgptHistoryRetired.add(key);}
+function chatgptHistoryPacketCurrent(p){return p?.event_kind==='source_loss'||!chatgptHistoryRetirementSaturated&&!chatgptHistoryRetired.has(chatgptHistoryRequestKey(p));}
+
+async function currentChatGptHistoryAuthority(tabId,payload) {
+  let current;try{current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_CHATGPT_SOURCE'},{frameId:0},v=>{try{resolve(chrome.runtime.lastError?null:v);}catch(_){resolve(null);}}));}catch(_){return null;}
+  if(!current||current.body_consent!==true||current.body_source_epoch!==payload.body_source_epoch||chatgptHistorySignals.page(current.page_url)?.cid!==payload.conversation_id
+    ||['source_epoch','request_id','request_sequence','request_started_at','generation_sequence'].some(k=>current[k]!==payload[k])||current.history_source_available!==payload.source_available
+    ||payload.event_kind==='history_response'&&(current.native_user_message_id!==payload.native_user_message_id||current.native_message_id!==payload.native_message_id||!['native-thread-search-selection-ids','native-message-role-ids-completed-actions'].includes(current.native_message_pair_source)))return null;
+  if(current.metadata_consent!==true||current.metadata_source_epoch!==payload.metadata_source_epoch){const{model,native_effort,metadata_source,metadata_source_epoch,...safe}=payload;return{...safe,metadata_consent:false};}
+  return payload;
+}
+
+const grokHistoryRetired=new Set();let grokHistoryRetirementSaturated=false;
+const grokHistoryRequestKey=p=>JSON.stringify([p.tab_id,p.conversation_id,p.source_epoch,p.body_source_epoch,p.request_id,p.request_sequence,p.generation_sequence,p.request_started_at]);
+function grokHistoryPacketCurrent(p){return p?.event_kind==='source_loss'||!grokHistoryRetirementSaturated&&!grokHistoryRetired.has(grokHistoryRequestKey(p));}
+function stripGrokHistoryMetadata(p){const{reported_response_model,native_requested_model,native_requested_effort,native_request_metadata_alias,metadata_source,metadata_source_epoch,...safe}=p;return {...safe,metadata_consent:false};}
+async function currentGrokHistoryAuthority(tabId,p){
+ let current;try{current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_GROK_SOURCE'},{frameId:0},v=>{try{resolve(chrome.runtime.lastError?null:v);}catch(_){resolve(null);}}));}catch(_){return null;}
+ if(!current||current.body_consent!==true||current.body_source_epoch!==p.body_source_epoch||grokHistorySignals.page(current.page_url)?.url!==p.url
+  ||['source_epoch','request_id','request_sequence','request_started_at','generation_sequence'].some(k=>current[k]!==p[k])||current.source_available!==p.source_available)return null;
+ const pair=current.grok_native_dom_pair;
+ if(p.event_kind==='history_response'&&(pair?.native_query_id!==p.native_query_id||pair.native_response_id!==p.native_response_id||pair.native_prompt!==p.prompt))return null;
+ return current.metadata_consent===true&&current.metadata_source_epoch===p.metadata_source_epoch?p:stripGrokHistoryMetadata(p);
+}
+async function currentGrokSnapshotAuthority(tabId,p){
+ let current;try{current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_GROK_SOURCE'},{frameId:0},v=>{try{resolve(chrome.runtime.lastError?null:v);}catch(_){resolve(null);}}));}catch(_){return null;}
+ const pair=current?.grok_native_dom_pair,route=grokHistorySignals.page(current?.page_url),reported=grokHistorySignals.page(p.url);
+ if(!current||current.body_consent!==true||current.body_source_epoch!==p.body_source_epoch||!route||route.url!==reported?.url||route.cid!==p.conversation_id
+  ||current.source_epoch!==p.grok_history_document_epoch||current.grok_history_source_available!==p.grok_history_source_available
+  ||JSON.stringify(pair||null)!==JSON.stringify(p.grok_native_dom_pair||null)
+  ||!grokHistorySignals.rootAliases(p,p.conversation_id,pair?.native_query_id,pair?.native_response_id))return null;
+ return p;
+}
+
+function stripGrokSnapshotAuthority(p){const{grok_native_dom_pair,grok_history_document_epoch,grok_history_source_available,...safe}=p;return safe;}
+
+const geminiHistoryRetired=new Set();let geminiHistoryRetirementSaturated=false;
+const geminiHistoryRequestKey=p=>JSON.stringify([p.tab_id,p.conversation_id,p.source_epoch,p.body_source_epoch,p.request_id,p.request_sequence,p.generation_sequence,p.request_started_at]);
+function rememberGeminiHistoryWithdrawal(p){if(p.event_kind!=='source_loss')return;
+ const key=geminiHistoryRequestKey(p);if(geminiHistoryRetired.has(key))return;if(geminiHistoryRetired.size>=2000){geminiHistoryRetirementSaturated=true;return;}geminiHistoryRetired.add(key);}
+function geminiHistoryPacketCurrent(p){return p?.event_kind==='source_loss'||!geminiHistoryRetirementSaturated&&!geminiHistoryRetired.has(geminiHistoryRequestKey(p));}
+
+async function currentGeminiHistoryAuthority(tabId,payload) {
+  let current;try{current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_GEMINI_SOURCE'},{frameId:0},v=>{
+    try{resolve(chrome.runtime.lastError?null:v);}catch(_){resolve(null);}
+  }));}catch(_){return null;}
+  if(!current || current.body_consent!==true || current.body_source_epoch!==payload.body_source_epoch
+    || geminiHistorySignals.pageId(current.page_url)!==payload.conversation_id
+    || ['source_epoch','request_id','request_sequence','request_started_at','generation_sequence'].some(k=>current[k]!==payload[k])
+    || current.history_source_available!==payload.source_available
+    || payload.event_kind==='history_response' && (current.native_query_id!==payload.native_query_id||current.gemini_completion_query_id!==payload.native_query_id||current.gemini_completion_response_id!==payload.native_response_id))return null;
+  return payload;
+}
+
+async function currentBodyAuthority(tabId, payload, bodyOnly = false) {
+  let current;
+  try { current = await new Promise(resolve => chrome.tabs.sendMessage(tabId,
+    { type: 'CHAT_WATCH_BODY_SOURCE' }, { frameId: 0 }, value => {
+      try { resolve(chrome.runtime.lastError ? null : value); } catch (_) { resolve(null); }
+    })); } catch (_) { current = null; }
+  const valid = current && typeof current.body_consent === 'boolean'
+    && /^[A-Za-z0-9_-]{8,100}:(0|[1-9]\d{0,15})$/.test(current.body_source_epoch || '');
+  if (!valid) return bodyOnly ? null : { ...payload, body_consent: false, body_source_epoch: undefined, ...(payload.session_id || payload.project_id ? { content: undefined, native_title: undefined, stream_optin: false } : {}) };
+  // A delayed report from a different document/config cannot become its successor's authority.
+  const dedicated = payload.provider === 'claude' && (payload.session_id || payload.project_id);
+  const sameEpoch = payload.body_source_epoch === current.body_source_epoch;
+  if (!sameEpoch && !dedicated) return null;
+  let url;
+  try { url = new URL(current.page_url); if (url.protocol !== 'https:' || url.username || url.password) return null; } catch (_) { return null; }
+  if (dedicated) {
+    let captured; try { captured = new URL(payload.url); } catch (_) { return null; }
+    if (url.origin !== 'https://claude.ai' || captured.origin !== url.origin || captured.pathname !== url.pathname) return null;
+    const allowed = current.body_consent === true && payload.stream_optin === true && sameEpoch;
+    return { ...payload, body_consent: current.body_consent, body_source_epoch: current.body_source_epoch,
+      stream_optin: allowed, ...(!allowed ? { content: undefined, native_title: undefined } : {}) };
   }
+  const paths = { chatgpt: /^\/c\/([^/]+)\/?$/, claude: /^\/chat\/([^/]+)\/?$/, gemini: /^\/app\/([^/]+)\/?$/, grok: /^\/c\/([^/]+)\/?$/ };
+  const origins = { chatgpt: ['https://chatgpt.com','https://chat.openai.com'], claude: ['https://claude.ai'], gemini: ['https://gemini.google.com'], grok: ['https://grok.com'] };
+  const match = paths[payload.provider]?.exec(url.pathname);
+  if (!origins[payload.provider]?.includes(url.origin) || !match
+    || match[1].toLowerCase() !== payload.conversation_id) return null;
+  if (bodyOnly && !current.body_consent) return null;
+  let route=url.origin+url.pathname;
+  if(payload.provider==='grok'&&payload.grok_history_document_epoch){
+    if(current.body_consent!==true)return {...stripGrokSnapshotAuthority(payload),body_consent:false,body_source_epoch:current.body_source_epoch,url:route};
+    const guarded=await currentGrokSnapshotAuthority(tabId,payload);
+    if(guarded)route=grokHistorySignals.page(current.page_url)?.url||route;
+    else payload=stripGrokSnapshotAuthority(payload);
+  }
+  return { ...payload, body_consent: current.body_consent, body_source_epoch: current.body_source_epoch, url: route };
+}
+
+function snapshotMetadataAtBoundary(body, stored, options, pageUrl) {
+  const { effort, model, model_source, model_label, url, ...structural } = body;
+  if (!runtime.isMetadataEnabled(stored) || options.isEffortCurrent?.() === false) return { ...structural, ...(url ? { url } : {}) };
+  const route = effort ? effortRoute(body.provider, pageUrl) : null;
+  const selected = model ? runtime.browserModelForSnapshot({ ...body, url: pageUrl }, body.conversation_id) : null;
+  const level = route && route.conversationId === body.conversation_id ? effort : '';
+  return { ...structural, ...(level ? { effort: level } : {}), ...(selected || {}),
+    ...(url ? { url } : {}), ...(level || selected ? { url: body.provider==='grok'&&body.grok_history_document_epoch?url:new URL(pageUrl).origin + new URL(pageUrl).pathname } : {}) };
+}
+
+globalThis.__orchestraGeminiUsageRelay = globalThis.__orchestraGeminiUsageBridge?.createRelay({
+  getTab: tabId => chrome.tabs.get(tabId),
+  queryScopeTabs: (windowId, chatUrl) => chrome.tabs.query({
+    windowId, url: chatUrl ? [chatUrl, 'https://gemini.google.com/usage'] : 'https://gemini.google.com/usage',
+  }),
+  readSource: (tabId, source) => chrome.tabs.sendMessage(tabId, source, { frameId: 0 }),
+  onTabChange: invalidate => {
+    chrome.tabs.onRemoved.addListener(tabId => invalidate(tabId));
+    chrome.tabs.onDetached?.addListener?.(invalidate);
+    chrome.tabs.onAttached?.addListener?.(invalidate);
+    chrome.tabs.onUpdated.addListener((tabId, change) => {
+      if (change.url || change.status === 'loading' || change.discarded === true) invalidate(tabId);
+    });
+  },
+  consentEnabled: async () => {
+    const consent = beginConsentRead([runtime.SEND_METADATA_KEY]);
+    return runtime.isMetadataEnabled(consent.resolve(await consent.pending));
+  },
+  consentGeneration: () => designMetadataConsentEpoch,
+  isClosed: tabId => closedTabs.has(tabId),
 });
 
-syncKeepAlive().catch(() => {});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabGenerationState.delete(tabId);
-  drBackstopByTab.delete(tabId);
-  drFrameButtonVisibleByTab.delete(tabId);
-  setGenInFlight(tabId, false).then(() => syncKeepAlive().catch(() => {})).catch(() => {});
-  chrome.storage.local.get([STORAGE_KEYS.apiBase, STORAGE_KEYS.token]).then(async (stored) => {
-    const apiBase = stored[STORAGE_KEYS.apiBase];
-    const token = stored[STORAGE_KEYS.token];
-    if (!apiBase || !token) return;
-    try {
-      await fetch(`${apiBase}/api/browser-chats/tab-closed`, {
+async function requestOnce(credentials, path, body, options) {
+  const genericConsentEpoch = designBodyConsentEpoch;
+  const geminiUsage = globalThis.__orchestraGeminiUsageRelay;
+  let geminiAccountSnapshot;
+  const clearIdentityCurrent = async () => {
+    if (path !== '/api/browser-chats/snapshot' || !options.clearChatGptIdentity) return true;
+    const identity = options.clearChatGptIdentity;
+    const route = effortRoute(identity.provider || 'chatgpt', await currentTabUrl(identity.tabId));
+    return !closedTabs.has(identity.tabId) && Boolean(route)
+      && route.conversationId === identity.conversationId
+      && sameEffortRoute(identity.provider || 'chatgpt', route.url, identity.url);
+  };
+  try {
+    if(path==='/api/browser-chats/cowork-child-permission-body'){
+      body=globalThis.__orchestraCoworkPermissionBodySignals?.normalizeBodyPacket(body,{tabId:body?.metadata?.tab_id});
+      if(!body)return{ok:false,superseded:true};
+    }
+    if (!await clearIdentityCurrent()) return { ok: false, superseded: true };
+    // Check at the actual outbound boundary, including credential-refresh retries. Old page
+    // relays and queued/cached histories cannot authorize metadata or text using their own flags.
+    const metadataRoute = ['/api/browser-chats/cowork-events',
+      '/api/browser-chats/design-observations', '/api/browser-chats/design-usage'].includes(path);
+    if (path === '/api/browser-chats/grok-history' || (path === '/api/browser-chats/gemini-history' || path === '/api/browser-chats/chatgpt-history') || path === '/api/browser-chats/claude-limits' || metadataRoute || path === '/api/browser-chats/snapshot' || path === '/api/browser-chats/stream-body' || path === '/api/browser-chats/claude-tools') {
+      const consent = beginConsentRead();
+      const pendingConsent = await consent.pending;
+      const pageUrl = path === '/api/browser-chats/snapshot' && (body.effort || body.model) ? await currentTabUrl(body.tab_id) : '';
+      const stored = consent.resolve(pendingConsent);
+      if(path==='/api/browser-chats/claude-limits'&&(!runtime.isMetadataEnabled(stored)||options.designMetadataConsentEpoch!==designMetadataConsentEpoch))body={...body,metadata_consent:false,source_available:false,event_kind:'source_loss',limits:[]};
+      if (metadataRoute) body = runtime.metadataPayloadWhenEnabled(path === '/api/browser-chats/design-usage' && options.designMetadataConsentEpoch !== designMetadataConsentEpoch ? {} : stored, body);
+      if (path === '/api/browser-chats/snapshot') body = snapshotMetadataAtBoundary(body, stored, options, pageUrl);
+      if (!runtime.isStreamingEnabled(stored) || path === '/api/browser-chats/claude-tools'
+        && (options.toolBodyConsentEpoch !== designBodyConsentEpoch || body.source_available !== true) || path === '/api/browser-chats/design-observations'
+        && (options.designBodyConsentEpoch !== designBodyConsentEpoch || body.source_available !== true)) {
+        // Ordinary reply streaming has no structural payload to send without consent.
+        if (path === '/api/browser-chats/grok-history' || path === '/api/browser-chats/stream-body' || (path === '/api/browser-chats/gemini-history' || path === '/api/browser-chats/chatgpt-history')) return { ok: true, forwarded: false };
+        if (['/api/browser-chats/cowork-events', '/api/browser-chats/design-observations', '/api/browser-chats/claude-tools'].includes(path)) {
+          const { content, native_title, stream_optin, ...structural } = body;
+          body = { ...structural, stream_optin: false, ...(path.endsWith('/claude-tools') ? { source_available: false, events: [] } : {}), ...(!runtime.isStreamingEnabled(stored) ? { title: '' } : {}) };
+        } else {
+          body = { ...body, title: '' };
+        }
+      }
+    }
+    const send = async () => {
+      if (!await clearIdentityCurrent()) return { superseded: true };
+      if(path==='/api/browser-chats/cowork-child-permissions'){body=await currentCoworkPermissionAuthority(body.tab_id,body);if(!body||options.coworkMetadataConsentEpoch!==designMetadataConsentEpoch)return{superseded:true};body=await currentCoworkPermissionAuthority(body.tab_id,body);if(!body||options.coworkMetadataConsentEpoch!==designMetadataConsentEpoch)return{superseded:true};}
+      if(path==='/api/browser-chats/cowork-query-limits'){body=await currentCoworkQueryLimitAuthority(body.tab_id,body);if(!body||options.coworkMetadataConsentEpoch!==designMetadataConsentEpoch)return{superseded:true};body=await currentCoworkQueryLimitAuthority(body.tab_id,body);if(!body||options.coworkMetadataConsentEpoch!==designMetadataConsentEpoch)return{superseded:true};}
+      if(path==='/api/browser-chats/design-child-request'){
+        let tab;try{tab=await chrome.tabs.get(body.tab_id);}catch(_){return{superseded:true};}
+        body=await currentDesignChildAuthority(body.tab_id,body);if(!body || closedTabs.has(body.tab_id) || designProjectFromPage(tab?.url)!==body.project_id)return{superseded:true};
+        const consent=beginConsentRead(),flags=consent.resolve(await consent.pending);
+        body=stripDesignChildPermissions(body,runtime.isStreamingEnabled(flags)&&options.designBodyConsentEpoch===designBodyConsentEpoch,
+          runtime.isMetadataEnabled(flags)&&options.designMetadataConsentEpoch===designMetadataConsentEpoch);if(!body)return{superseded:true};
+      }
+      if(path==='/api/browser-chats/grok-history'){
+        body=await currentGrokHistoryAuthority(body.tab_id,body);
+        if(!body)return{superseded:true};
+      }
+      if(path==='/api/browser-chats/gemini-history'||path==='/api/browser-chats/chatgpt-history'){
+        let tab;try{tab=await chrome.tabs.get(body.tab_id);}catch(_){return{superseded:true};}
+        body=await (path.endsWith('/chatgpt-history')?currentChatGptHistoryAuthority:currentGeminiHistoryAuthority)(body.tab_id,body);
+        if(!body || closedTabs.has(body.tab_id) || (path.endsWith('/chatgpt-history')?chatgptHistorySignals.page(tab?.url)?.cid:geminiHistorySignals.pageId(tab?.url))!==body.conversation_id
+          || genericConsentEpoch!==designBodyConsentEpoch || (path.endsWith('/chatgpt-history')?options.chatgptBodyConsentEpoch:options.geminiBodyConsentEpoch)!==designBodyConsentEpoch
+          || consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true || Date.now()-body.t>75000)return{superseded:true};
+      }
+      if (path === '/api/browser-chats/design-usage' || path === '/api/browser-chats/claude-tools') {
+        if (closedTabs.has(body.tab_id)) return { superseded: true };
+        let tab; try { tab = await chrome.tabs.get(body.tab_id); } catch (_) { return { superseded: true }; }
+        if (closedTabs.has(body.tab_id)) return { superseded: true };
+        if (path.endsWith('/design-usage')) {
+          if (designProjectFromPage(tab?.url) !== body.project_id || Date.now() - Date.parse(body.observed_at) > 15000) return { superseded: true };
+        } else {
+          if (Date.now() - body.t > 75000) return { superseded: true };
+          const current = claudeToolSignals.pageId(tab?.url) === body.conversation_id;
+          const owner = p29ToolOwners.get(body.tab_id);
+          const clear = body.stream_optin === false && body.source_available === false && !body.events.length
+            && owner?.conversation_id === body.conversation_id && owner.source_epoch === body.source_epoch && owner.request_id === body.request_id;
+          if (!current && !clear) return { superseded: true };
+        }
+      }
+      if (['/api/browser-chats/snapshot','/api/browser-chats/stream-body','/api/browser-chats/design-observations','/api/browser-chats/cowork-events','/api/browser-chats/claude-tools'].includes(path)) {
+        if (!(path.endsWith('/claude-tools') && body.stream_optin === false)) body = options.clearChatGptIdentity || options.clearChatRowRoute
+          ? await workerStructuralSnapshot(body, options)
+          : await currentBodyAuthority(body.tab_id, body, path.endsWith('/stream-body') || path.endsWith('/claude-tools'));
+        if (!body) return { superseded: true };
+      }
+      if(path==='/api/browser-chats/design-observations')body=await currentDesignMetadataAuthority(body.tab_id,body);
+      if(path==='/api/browser-chats/claude-limits'){body=await currentMetadataAuthority(body.tab_id,body);if(!body)return{superseded:true};if(options.designMetadataConsentEpoch!==designMetadataConsentEpoch)body={...body,metadata_consent:false,source_available:false,event_kind:'source_loss',limits:[]};}
+      if (genericConsentEpoch !== designBodyConsentEpoch) {
+        if (path === '/api/browser-chats/grok-history' || path === '/api/browser-chats/stream-body' || (path === '/api/browser-chats/gemini-history' || path === '/api/browser-chats/chatgpt-history')) return { superseded: true };
+        if (path === '/api/browser-chats/snapshot') body = { ...stripGrokSnapshotAuthority(body), body_consent: false, body_source_epoch: undefined };
+        if (['/api/browser-chats/cowork-events','/api/browser-chats/design-observations'].includes(path)) body = { ...body, content: undefined, native_title: undefined, stream_optin: false, body_consent: false, body_source_epoch: undefined };
+      }
+      if(path==='/api/browser-chats/design-child-request'){
+        let finalTab;try{finalTab=await chrome.tabs.get(body.tab_id);}catch(_){return{superseded:true};}
+        if(closedTabs.has(body.tab_id)||designProjectFromPage(finalTab?.url)!==body.project_id)return{superseded:true};
+      }
+      // Recheck notifications after the last awaited route read, without another
+      // await before fetch. A revocation followed by re-enable is still a new epoch.
+      if (path === '/api/browser-chats/claude-tools' && (options.toolBodyConsentEpoch !== designBodyConsentEpoch
+        || consentObservations.get(runtime.STREAM_BODY_KEY)?.value !== true)) {
+        body = { ...body, source_available: false, stream_optin: false, events: [] };
+      }
+      if (path === '/api/browser-chats/design-usage' && (options.designMetadataConsentEpoch !== designMetadataConsentEpoch
+        || consentObservations.get(runtime.SEND_METADATA_KEY)?.value !== true)) body = runtime.metadataPayloadWhenEnabled({}, body);
+      // A Cowork history's model, effort and token-count fields: the switch can turn off while this attempt awaits the
+      // page's body source (currentBodyAuthority above), after the boundary read it on.
+      if (path === '/api/browser-chats/cowork-events'
+        && consentObservations.get(runtime.SEND_METADATA_KEY)?.value !== true) body = runtime.metadataPayloadWhenEnabled({}, body);
+      if((path==='/api/browser-chats/gemini-history'||path==='/api/browser-chats/chatgpt-history') && ((path.endsWith('/chatgpt-history')?options.chatgptBodyConsentEpoch:options.geminiBodyConsentEpoch)!==designBodyConsentEpoch || closedTabs.has(body.tab_id) || consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true))return{superseded:true};
+      if(path==='/api/browser-chats/design-child-request'){
+        if(closedTabs.has(body.tab_id))return{superseded:true};
+        body=fenceDesignChildPacket(body);if(!body)return{superseded:true};
+        body=stripDesignChildPermissions(body,options.designBodyConsentEpoch===designBodyConsentEpoch,
+          options.designMetadataConsentEpoch===designMetadataConsentEpoch);if(!body)return{superseded:true};
+      }
+      if(path==='/api/browser-chats/design-observations' && options.designMetadataConsentEpoch!==designMetadataConsentEpoch)body={...body,
+        metadata_consent:false,model_metadata_enabled:false,model_metadata_available:false,observations:body.observations.map(({model_selector,...o})=>o)};
+      if(path.endsWith('/chatgpt-history')&&(options.chatgptMetadataConsentEpoch!==designMetadataConsentEpoch||consentObservations.get(runtime.SEND_METADATA_KEY)?.value!==true)){const{model,native_effort,metadata_source,metadata_source_epoch,...safe}=body;body={...safe,metadata_consent:false};}
+      if(path.endsWith('/chatgpt-history')){let finalTab;try{finalTab=await chrome.tabs.get(body.tab_id);}catch(_){return{superseded:true};}
+        if(closedTabs.has(body.tab_id)||chatgptHistorySignals.page(finalTab?.url)?.cid!==body.conversation_id||options.chatgptBodyConsentEpoch!==designBodyConsentEpoch
+          ||consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true||!chatgptHistoryPacketCurrent(body))return{superseded:true};
+        if(options.chatgptMetadataConsentEpoch!==designMetadataConsentEpoch||consentObservations.get(runtime.SEND_METADATA_KEY)?.value!==true){const{model,native_effort,metadata_source,metadata_source_epoch,...safe}=body;body={...safe,metadata_consent:false};}}
+      if(path.endsWith('/gemini-history')){let finalTab;try{finalTab=await chrome.tabs.get(body.tab_id);}catch(_){return{superseded:true};}
+        if(closedTabs.has(body.tab_id)||geminiHistorySignals.pageId(finalTab?.url)!==body.conversation_id||options.geminiBodyConsentEpoch!==designBodyConsentEpoch
+          ||consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true||!geminiHistoryPacketCurrent(body))return{superseded:true};}
+      if(path.endsWith('/grok-history')||path.endsWith('/snapshot')&&body.grok_history_document_epoch){
+        let finalTab;try{finalTab=await chrome.tabs.get(body.tab_id);}catch(_){return{superseded:true};}
+        if(path.endsWith('/grok-history')){
+          if(closedTabs.has(body.tab_id)||!grokHistoryPacketCurrent(body)||grokHistorySignals.page(finalTab?.url)?.url!==body.url
+            ||genericConsentEpoch!==designBodyConsentEpoch||options.grokBodyConsentEpoch!==designBodyConsentEpoch
+            ||consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true||Date.now()-body.t>75000)return{superseded:true};
+          if(options.grokMetadataConsentEpoch!==designMetadataConsentEpoch||consentObservations.get(runtime.SEND_METADATA_KEY)?.value!==true)body=stripGrokHistoryMetadata(body);
+        }else if(grokHistorySignals.page(finalTab?.url)?.url!==body.url||genericConsentEpoch!==designBodyConsentEpoch||consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true){
+          body=stripGrokSnapshotAuthority(body);
+          if(genericConsentEpoch!==designBodyConsentEpoch||consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true)body={...body,body_consent:false,body_source_epoch:undefined};
+        }
+      }
+      if(path==='/api/browser-chats/cowork-child-permission-body'){
+        const packet=body,tabId=packet.metadata.tab_id,consent=beginConsentRead(),flags=consent.resolve(await consent.pending);
+        if(!runtime.isStreamingEnabled(flags)||!runtime.isMetadataEnabled(flags))return{superseded:true};
+        const pageUrl=await currentTabUrl(tabId);if(pageUrl!==packet.metadata.url||closedTabs.has(tabId))return{superseded:true};
+        let current;try{current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_COWORK_PERMISSION_BODY_SOURCE'},{frameId:0},v=>{try{resolve(chrome.runtime.lastError?null:v);}catch(_){resolve(null);}}));}catch(_){return{superseded:true};}
+        if(!current||Object.keys(current).some(k=>!['body_consent','body_source_epoch','metadata_consent','metadata_source_epoch','page_url'].includes(k))
+          ||current.body_consent!==true||current.body_source_epoch!==packet.body_source_epoch
+          ||current.metadata_consent!==true||current.metadata_source_epoch!==packet.metadata.metadata_source_epoch||current.page_url!==packet.metadata.url
+          ||closedTabs.has(tabId)||genericConsentEpoch!==designBodyConsentEpoch||options.coworkBodyConsentEpoch!==designBodyConsentEpoch
+          ||options.coworkMetadataConsentEpoch!==designMetadataConsentEpoch
+          ||consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true||consentObservations.get(runtime.SEND_METADATA_KEY)?.value!==true)return{superseded:true};
+      }
+      if (path === '/api/browser-chats/gemini-limits') {
+        const report = options.geminiUsageReport;
+        if (!await geminiUsage?.authorize(report, body) || !geminiUsage.valid(report.ticket)) return { superseded: true };
+      }
+      if (path === '/api/browser-chats/snapshot' && body.provider === 'gemini' && body.metadata_consent === true && geminiUsage) {
+        const account = await geminiUsage.prepare(body);
+        if (options.isCurrent?.() === false || closedTabs.has(body.tab_id)) return { superseded: true };
+        if (genericConsentEpoch !== designBodyConsentEpoch) body = { ...body, body_consent: false, body_source_epoch: undefined };
+        if (account && geminiUsage.valid(account)) {
+          body = { ...body, gemini_account_id: account.account.account_id,
+            gemini_account_observed_at_ms: account.account.observed_at_ms };
+          geminiAccountSnapshot = account;
+        }
+      }
+      return fetchWithTimeout(`${credentials.apiBase}${path}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Browser-Chat-Token': token,
+          'X-Browser-Chat-Token': credentials.credential,
         },
-        body: JSON.stringify({ tab_id: tabId }),
+        body: JSON.stringify(body),
+        signal: options.signal,
+      }, options.timeoutMs || REQUEST_TIMEOUT_MS);
+    };
+    const response = options.isCurrent && path === '/api/browser-chats/snapshot'
+      ? await postCurrentChatGptSnapshot(body.tab_id, options.isCurrent, async waited => {
+        // Consent and route can change while an earlier POST is in flight. Recheck at this
+        // attempt's outbound boundary, after the send slot is available.
+        if (waited) {
+          const consent = beginConsentRead();
+          const pendingConsent = await consent.pending;
+          const pageUrl = body.effort || body.model ? await currentTabUrl(body.tab_id) : '';
+          const stored = consent.resolve(pendingConsent);
+          body = snapshotMetadataAtBoundary(body, stored, options, pageUrl);
+          if (!runtime.isStreamingEnabled(stored)) body = { ...body, title: '' };
+        }
+        if (!options.isCurrent()) return { superseded: true };
+        const response = await send();
+        if (response.ok && ['chatgpt', 'claude'].includes(body.provider)) await rememberChatGptSnapshot(body);
+        return response;
+      }) : await send();
+    if (response.superseded) return { ok: false, superseded: true };
+    if (response.ok && geminiAccountSnapshot) {
+      void geminiUsage.report(geminiAccountSnapshot).then(report => {
+        if (report) return requestOnce(credentials, '/api/browser-chats/gemini-limits', report.payload, { geminiUsageReport: report });
       });
-    } catch {
-      /* ignore */
     }
+    // The Cowork route promises admission in its JSON body. A successful HTTP transport alone
+    // must not claim that a native row replaced the previous chat row.
+    let admitted = response.ok;
+    if (admitted && ['/api/browser-chats/cowork-events','/api/browser-chats/cowork-child-permission-body'].includes(path)) {
+      try {
+        const reply = await response.json();
+        admitted = reply?.ok === true && !reply.ignored;
+      } catch (_) { admitted = false; }
+    }
+    return {
+      ok: admitted,
+      ...(options.grokReceiptRequired?{grok_snapshot_receipt_forwarded:!!body.grok_history_document_epoch}:{}),
+      ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: admitted && (await response.json())?.gemini_history_snapshot_accepted === true } : {}),
+      unauthorized: response.status === 401,
+      refused: response.status === 400 || (response.ok && !admitted),
+    };
+  } catch (_) {
+    return { ok: false, unauthorized: false, refused: false };
+  }
+}
+
+function signalAborted(signal) {
+  return Boolean(signal && signal.aborted);
+}
+
+// Send one request to the selected Orchestra. A failed request refreshes credentials at that
+// same address and retries once; a request Orchestra itself refused (400: a stale or invalid
+// observation) or one its owner abandoned is not retried.
+async function deliver(path, body, options = {}) {
+  let credentials = await loadCredentials();
+  if (!credentials) return { ok: false, connected: false };
+
+  let result = await requestOnce(credentials, path, body, options);
+  if (result.ok) return { ok: true, connected: true, forwarded: result.forwarded !== false, ...(options.grokReceiptRequired?{grok_snapshot_receipt_forwarded:result.grok_snapshot_receipt_forwarded}: {}),
+    ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: result.gemini_history_snapshot_accepted === true } : {}) };
+  if (result.superseded) return { ok: false, superseded: true };
+  if (result.refused || signalAborted(options.signal)) return { ok: false, connected: true };
+
+  credentials = await loadCredentials(credentials);
+  if (!credentials) return { ok: false, connected: false };
+  if (signalAborted(options.signal)) return { ok: false, connected: true };
+  result = await requestOnce(credentials, path, body, options);
+  if (result.ok) return { ok: true, connected: true, forwarded: result.forwarded !== false, ...(options.grokReceiptRequired?{grok_snapshot_receipt_forwarded:result.grok_snapshot_receipt_forwarded}: {}),
+    ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: result.gemini_history_snapshot_accepted === true } : {}) };
+  if (result.superseded) return { ok: false, superseded: true };
+  if (result.unauthorized && cachedCredentials === credentials) cachedCredentials = null;
+  return { ok: false, connected: true };
+}
+
+async function persistStatus(nextStatus) {
+  currentStatus = runtime.sanitizeStatus(nextStatus);
+  try {
+    await chrome.storage.session.set({ [STORAGE_KEYS.publicStatus]: currentStatus });
+  } catch (_) {
+    // The in-memory status remains safe and available to the popup.
+  }
+}
+
+async function restoreStatus() {
+  try {
+    const stored = await chrome.storage.session.get([STORAGE_KEYS.publicStatus]);
+    currentStatus = runtime.sanitizeStatus(stored[STORAGE_KEYS.publicStatus]);
+  } catch (_) {
+    currentStatus = runtime.defaultStatus();
+  }
+}
+
+function extensionVersion() {
+  try {
+    return String((chrome.runtime.getManifest() || {}).version || '');
+  } catch (_) {
+    return '';
+  }
+}
+
+async function updateDeliveryStatus(snapshot, delivery) {
+  const provider = runtime.PROVIDERS.find((candidate) => candidate.id === snapshot.provider);
+  await persistStatus({
+    connectionState: delivery.connected
+      ? runtime.CONNECTION_STATES.connected
+      : runtime.CONNECTION_STATES.disconnected,
+    deliveryState: delivery.ok
+      ? runtime.DELIVERY_STATES.delivered
+      : runtime.DELIVERY_STATES.error,
+    provider: provider ? provider.id : '',
+    chatState: runtime.deriveChatState({
+      supported: Boolean(provider),
+      generating: snapshot.generating,
+      needsInput: snapshot.needs_input,
+    }),
+    taskAssociated: false,
   });
+}
+
+// Claude web deliveries update only the popup's connection and delivery lines, and only when
+// they change.
+function recordClaudeWebDelivery(delivery) {
+  const connectionState = delivery.connected
+    ? runtime.CONNECTION_STATES.connected
+    : runtime.CONNECTION_STATES.disconnected;
+  const deliveryState = delivery.ok ? runtime.DELIVERY_STATES.delivered : runtime.DELIVERY_STATES.error;
+  if (currentStatus.connectionState === connectionState && currentStatus.deliveryState === deliveryState) return;
+  persistStatus({ ...currentStatus, connectionState, deliveryState }).catch(() => {});
+}
+
+// The persisted check of the live reply streaming opt-in before any page text is sent: a Claude
+// Code turn's content, or a Design or Cowork page title. The relay checks it first; this is the
+// second check.
+async function streamBodyOptedIn() {
+  const consent = beginConsentRead([runtime.STREAM_BODY_KEY]);
+  return runtime.isStreamingEnabled(consent.resolve(await consent.pending));
+}
+
+// Whether content-watch.js reports chat state from this page: a supported chat site, except the
+// Claude Code, Design and Cowork pages, which have observers of their own.
+function isChatPage(rawUrl) {
+  return Boolean(runtime.providerFromUrl(rawUrl)) && !runtime.claudeWebSurfaceFromUrl(rawUrl);
+}
+
+// The tab's address now, or '' when Chrome cannot say (the tab closed, for example).
+async function currentTabUrl(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return tab && typeof tab.url === 'string' ? tab.url : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+// A chat row in Orchestra belongs to the page that reported it, and only a later report from that
+// tab replaces it. When the tab moves to a Claude Code, Design or Cowork page (content-watch.js
+// reports nothing there) or off the chat sites, no report follows, so the row would keep its last
+// state: "generating" when the move came mid-reply. The worker clears it instead.
+// - Still on claude.ai: the tab's row becomes "no chat here", the same snapshot content-watch.js
+//   sends from a claude.ai page that shows no chat. A tab close would also retire the Code or
+//   Design observer that is starting in that tab.
+// - Off the chat sites: the tab close that the next tab sync would send anyway.
+// Leaving a chat is not a finish: nothing is completed, and a task watching that chat keeps
+// waiting until the chat is seen again.
+//
+// The worker's memory of a tab (tabStates) does not survive Chrome stopping the worker, which it
+// does after about 30 s without events; content-watch.js reports only changes, so a long reply is
+// enough. A move to a Code or Design page therefore clears the tab's row even when the worker
+// remembers none: there the tab's row can only be a chat's, or a Cowork task's the tab no longer
+// shows (Code and Design rows are kept apart from it, and the Cowork applier ignores a missing row).
+// Once per move there, not on every address change inside those pages. A confirmed Cowork
+// owner keeps its row only while that exact session is current. The conditional Cowork clear
+// removes its ordinary row without touching a newly admitted Code or Design watch.
+const chatRowsCleared = new Set();
+async function clearChatRowIfLeft(tabId, rawUrl, inTabPostLane = false) {
+  const url = rawUrl === undefined ? await currentTabUrl(tabId) : String(rawUrl || '');
+  if (closedTabs.has(tabId) || !url) return;
+  const surface = runtime.claudeWebSurfaceFromUrl(url);
+  const coworkOwner = await admittedCowork(tabId);
+  if (rawUrl !== undefined && (coworkOwner || surface === 'cowork')
+      && await currentTabUrl(tabId) !== url) return;
+  const coworkSession = surface === 'cowork' && coworkSignals.pageSessionId(url);
+  if (isChatPage(url) && !coworkOwner) return;
+  if (coworkSession && coworkOwner?.sessionId === coworkSession) return;
+  const hadChatGpt = chatGptReports.has(tabId) || chatGptTabPosts.has(tabId);
+  const report = chatGptReports.get(tabId);
+  if (!report?.routeUrl || !sameEffortRoute(report.provider, report.routeUrl, url)) chatGptReports.delete(tabId);
+  if (!tabStates.has(tabId)
+    && !hadChatGpt
+    && !coworkOwner
+    && (chatRowsCleared.has(tabId) || !['code', 'design', 'cowork'].includes(surface))) return;
+  tabStates.delete(tabId);
+  const cleanup = async () => {
+    const liveUrl = await currentTabUrl(tabId);
+    if ((coworkOwner || surface === 'cowork') && liveUrl !== url) return;
+    const currentOwner = await admittedCowork(tabId);
+    if (coworkSession && currentOwner?.sessionId === coworkSession) return;
+    if (coworkOwner && currentOwner?.sessionId !== coworkOwner.sessionId) return;
+    const liveSurface = runtime.claudeWebSurfaceFromUrl(liveUrl);
+    const provider = ['code', 'design', 'cowork'].includes(liveSurface)
+      ? runtime.providerFromUrl(liveUrl) : null;
+    const delivery = coworkOwner
+      ? await deliver('/api/browser-chats/cowork-row-clear', {
+        tab_id: tabId, session_id: coworkOwner.sessionId,
+      }) : provider
+      ? await deliver('/api/browser-chats/snapshot', {
+        tab_id: tabId,
+        extension_version: extensionVersion(),
+        ...runtime.sanitizeSnapshot({ provider: provider.id }),
+      }, { clearChatRowRoute: liveUrl }) : await deliver('/api/browser-chats/tab-closed', { tab_id: tabId });
+    if (delivery.ok) {
+      if (provider) chatRowsCleared.add(tabId);
+      await forgetChatGptEffort(tabId);
+      await forgetCowork(tabId);
+    }
+    return delivery;
+  };
+  // Queue at the route observation, before credential discovery or another tab report can run.
+  if (!inTabPostLane && (hadChatGpt || surface === 'cowork' || coworkOwner)) await queueChatGptTabPost(tabId, cleanup);
+  else await cleanup();
+}
+
+async function handleStateMessage(message, sender) {
+  const tabId = sender.tab && sender.tab.id;
+  if (!Number.isInteger(tabId)) return { ok: false };
+  const original=message.payload||{},pair=original.grok_native_dom_pair;
+  const nativeGrok=original.provider==='grok'&&!!original.grok_history_document_epoch;
+  if(nativeGrok&&(sender.frameId!==0||!grokHistorySignals.rootAliases(original,String(original.conversation_id||'').trim().toLowerCase(),pair?.native_query_id,pair?.native_response_id)))return{ok:false,error:'Foreign Grok native DOM receipt owner'};
+  const snapshot = {...runtime.sanitizeSnapshot({ ...original, url: sender.tab?.url }),
+    ...(nativeGrok?{grok_native_dom_pair:pair,grok_history_document_epoch:original.grok_history_document_epoch,grok_history_source_available:original.grok_history_source_available,url:original.url}:{})};
+  if (!snapshot.provider) return { ok: false };
+  const nativeGeminiReceipt = snapshot.provider === 'gemini' && original.gemini_history_snapshot_receipt_requested === true;
+  const geminiDOMWork = snapshot.provider === 'gemini' && original.gemini_dom_working === true
+    && sender.frameId === 0 && snapshot.generating && snapshot.body_consent && snapshot.gemini_response_id
+    && geminiHistorySignals?.pageId(sender.tab?.url) === snapshot.conversation_id;
+  if (nativeGeminiReceipt && (sender.frameId !== 0 || !snapshot.conversation_id
+    || geminiHistorySignals.pageId(sender.tab?.url) !== snapshot.conversation_id || snapshot.body_consent !== true
+    || !snapshot.gemini_completion_response_id)) return { ok: false };
+  if (closedTabs.has(tabId)) return { ok: false };
+  const sourceChatGptRoute = effortRoute(snapshot.provider, sender.tab?.url);
+  const report = (snapshot.provider === 'chatgpt' || (['gemini', 'grok'].includes(snapshot.provider) && snapshot.model)
+      || (snapshot.provider === 'claude' && (snapshot.effort || snapshot.model
+        || chatGptReports.get(tabId)?.provider === 'claude')))
+    ? { provider: snapshot.provider, effortRevoked: false,
+      routeUrl: sourceChatGptRoute?.conversationId === snapshot.conversation_id ? sourceChatGptRoute.url : '',
+      conversationId: snapshot.conversation_id } : null;
+  const followingChatGpt = !report && (chatGptReports.has(tabId) || chatGptTabPosts.has(tabId));
+  if (followingChatGpt) chatGptReports.delete(tabId);
+  if (report) chatGptReports.set(tabId, report);
+  const isCurrent = () => !report || chatGptReports.get(tabId) === report;
+  const coworkReportsBefore = coworkReports.get(tabId);
+  // A snapshot sent just before its tab left the chat page can arrive after the move. It is not
+  // delivered: it would bring back the row the move cleared.
+  const pageUrl = await currentTabUrl(tabId);
+  if (closedTabs.has(tabId)) return { ok: false };
+  if (!isCurrent()) return { ok: true };
+  if (report && !pageUrl) return { ok: false };
+  if (pageUrl && !isChatPage(pageUrl)) {
+    await clearChatRowIfLeft(tabId, pageUrl);
+    return { ok: false };
+  }
+
+  const stateBody = {
+    tab_id: tabId,
+    extension_version: extensionVersion(),
+    ...snapshot,
+    ...(nativeGeminiReceipt ? { gemini_history_snapshot_receipt_requested: true } : {}),
+    ...(geminiDOMWork ? { gemini_dom_working: true } : {}),
+    ...(snapshot.provider === 'gemini' && original.gemini_research_active === true ? { gemini_research_active: true } : {}),
+    ...(snapshot.provider === 'gemini' && original.gemini_research_complete === true ? { gemini_research_complete: true } : {}),
+  };
+  const route = effortRoute(snapshot.provider, pageUrl);
+  if (!route || route.conversationId !== snapshot.conversation_id) { delete stateBody.effort; delete stateBody.model; delete stateBody.model_source; delete stateBody.model_label; }
+  else stateBody.url = route.url;
+  if (snapshot.model && ['gemini', 'grok'].includes(snapshot.provider)) {
+    const selected = runtime.browserModelForSnapshot({ ...snapshot, url: pageUrl }, snapshot.conversation_id);
+    if (selected) { Object.assign(stateBody, selected); const u = new URL(pageUrl); stateBody.url = u.origin + u.pathname; }
+  }
+  if(nativeGrok)stateBody.url=original.url;
+  if (geminiDOMWork) {
+    if (geminiHistorySignals.pageId(pageUrl) !== snapshot.conversation_id) return { ok: false };
+    stateBody.url = 'https://gemini.google.com/app/' + snapshot.conversation_id;
+  }
+  const post = async () => {
+    if (closedTabs.has(tabId)) return { ok: false, superseded: true };
+    const delivery = await deliver('/api/browser-chats/snapshot', stateBody,
+      { ...(report?{isCurrent,isEffortCurrent:()=>!report.effortRevoked}:{}),...(nativeGrok?{grokReceiptRequired:true}:{}),
+        ...(nativeGeminiReceipt ? { geminiReceiptRequired: true } : {}) });
+    if (delivery.ok && followingChatGpt) await forgetChatGptEffort(tabId);
+    if (delivery.ok) await forgetCowork(tabId);
+    return delivery;
+  };
+  const delivery = await (report ? post() : queueChatGptTabPost(tabId, post));
+  if (!isCurrent() || delivery.superseded) return { ok: !nativeGrok };
+  await updateDeliveryStatus(snapshot, delivery);
+  if (!isCurrent()) return { ok: true };
+  if (!delivery.ok || nativeGrok && !delivery.grok_snapshot_receipt_forwarded
+    || nativeGeminiReceipt && !delivery.gemini_history_snapshot_accepted) return { ok: false };
+
+  const previous = tabStates.get(tabId) || { generating: false, conversationId: '' };
+  const conversationId = snapshot.conversation_id || previous.conversationId;
+  if (conversationId && snapshot.cancel_signal) {
+    await deliver('/api/browser-chats/cancel', {
+      provider: snapshot.provider,
+      conversation_id: conversationId,
+      ...(snapshot.provider === 'gemini' ? { tab_id: tabId } : {}),
+    });
+  } else if (conversationId && (snapshot.completion_signal || (previous.generating && !snapshot.generating))) {
+    await deliver('/api/browser-chats/complete', {
+      provider: snapshot.provider,
+      conversation_id: conversationId,
+    });
+  }
+  // A Cowork task that reported while this snapshot was on its way owns the tab's row now.
+  if (!isCurrent()) return { ok: true };
+  if (coworkReports.get(tabId) !== coworkReportsBefore) return { ok: true };
+  chatRowsCleared.delete(tabId);
+  tabStates.set(tabId, {
+    generating: snapshot.generating,
+    conversationId,
+    snapshot,
+  });
+  // The tab may have left the chat page while this snapshot was on its way, before the worker
+  // held any row to clear for it.
+  await clearChatRowIfLeft(tabId);
+  if (nativeGeminiReceipt) {
+    const current = !closedTabs.has(tabId) && geminiHistorySignals.pageId(await currentTabUrl(tabId)) === snapshot.conversation_id;
+    return current ? { ok: true, gemini_history_snapshot_accepted: true } : { ok: false };
+  }
+  return { ok: true };
+}
+
+async function handleAssistantContent(message, sender) {
+  const tabId = sender.tab && sender.tab.id;
+  if (!Number.isInteger(tabId)) return { ok: false, forwarded: false };
+  const raw = message.payload || {}, geminiDOM = geminiHistorySignals?.normalizeDOMBody(raw);
+  if (geminiDOM === null || geminiDOM && (sender.frameId !== 0 || geminiHistorySignals.pageId(sender.tab?.url) !== raw.conversation_id
+    || geminiHistorySignals.pageId(await currentTabUrl(tabId)) !== raw.conversation_id)) return { ok: false, forwarded: false };
+  const consent = beginConsentRead([runtime.STREAM_BODY_KEY]);
+  const stored = consent.resolve(await consent.pending);
+  const payload = runtime.assistantPayloadWhenEnabled(stored, raw);
+  if (!payload) return { ok: true, forwarded: false };
+  const delivery = await deliver('/api/browser-chats/stream-body', {
+    tab_id: tabId,
+    ...payload,
+    ...(geminiDOM || {}),
+  });
+  return { ok: delivery.ok, forwarded: delivery.ok && delivery.forwarded !== false };
+}
+
+function sendTabMessage(tabId, message) {
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, message, (response) => {
+      try {
+        if (chrome.runtime.lastError) {
+          resolve(null);
+          return;
+        }
+      } catch (_) {
+        resolve(null);
+        return;
+      }
+      resolve(response || null);
+    });
+  });
+}
+
+function isClaudeOrigin(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '')).origin === 'https://claude.ai';
+  } catch (_) {
+    return false;
+  }
+}
+
+// Whether the claude.ai page scripts are already running in this tab's page.
+async function claudeWebPageScriptsPresent(tabId) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    func: () => typeof globalThis.__orchestraCoworkWatchCleanup === 'function'
+      && typeof globalThis.__orchestraClaudeBrowserToolCleanup === 'function',
+  });
+  return Boolean(results && results[0] && results[0].result === true);
+}
+
+// A tab opened before the extension was installed or updated has none of its scripts (or old
+// ones). Each isolated script answers a ping with the runtime revision; a missing or old answer
+// re-injects it.
+async function ensureTabRuntime(tab) {
+  if (!tab || !Number.isInteger(tab.id) || !runtime.providerFromUrl(tab.url)) return;
+  // grok.com is not watched (browser-grok is archived; no host permission): nothing is injected there.
+  if (runtime.providerFromUrl(tab.url).id === 'grok') return;
+  if (isClaudeOrigin(tab.url)) {
+    const relay = await sendTabMessage(tab.id, { type: 'CHAT_WATCH_CLAUDE_WEB_PING' });
+    if (!relay || relay.revision !== runtime.RUNTIME_REVISION) {
+      try {
+        // On a fresh page load Chrome can report the tab complete before the declared relay has
+        // loaded, while the declared page scripts are already running and may be holding the
+        // task's first history. Those are never replaced; page scripts are injected only into a
+        // page that has none (a tab opened before the extension was installed).
+        if (!(await claudeWebPageScriptsPresent(tab.id))) {
+          // Page scripts first, so they are listening when the relay announces watching is on.
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: [...CLAUDE_WEB_PAGE_FILES],
+            world: 'MAIN',
+          });
+        }
+        // A relay injected here is replaced by the declared one if that loads later.
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: [...CLAUDE_WEB_RELAY_FILES],
+        });
+      } catch (_) {
+        // Restricted or not-yet-ready pages receive the declared scripts on their next refresh.
+      }
+    }
+  }
+  const response = await sendTabMessage(tab.id, { type: 'CHAT_WATCH_RUNTIME_PING' });
+  if (response && response.revision === runtime.RUNTIME_REVISION) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['runtime-contract.js', 'claude-body-association.js', 'content-watch.js'],
+    });
+  } catch (_) {
+    // Restricted or not-yet-ready pages receive the declared scripts on their next refresh.
+  }
+}
+
+async function ensureProviderTabs() {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: PROVIDER_TAB_PATTERNS });
+  } catch (_) {
+    return;
+  }
+  await Promise.all((tabs || []).map((tab) => ensureTabRuntime(tab)));
+}
+
+async function synchronizeOpenTabs() {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: PROVIDER_TAB_PATTERNS });
+  } catch (_) {
+    return;
+  }
+  const tabIds = (tabs || []).map((tab) => tab.id).filter(Number.isInteger);
+  await deliver('/api/browser-chats/tabs-sync', { tab_ids: tabIds });
+}
+
+async function statusForActiveTab() {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (_) {
+    return runtime.sanitizeStatus(currentStatus);
+  }
+  const tab = tabs[0];
+  const provider = tab && runtime.providerFromUrl(tab.url);
+  // A grok.com tab is not watched (browser-grok is archived): the popup states it as unsupported.
+  if (!provider || provider.id === 'grok') {
+    return runtime.sanitizeStatus({
+      ...currentStatus,
+      provider: '',
+      surface: '',
+      chatState: runtime.CHAT_STATES.unsupported,
+      taskAssociated: false,
+    });
+  }
+  const surface = provider.id === 'claude' ? runtime.claudeWebSurfaceFromUrl(tab.url) : '';
+  // A claude.ai/code page (since 2026-11-18) and a standalone Claude Design page (since 2026-11-19) are not watched: the popup
+  // states them as unsupported.
+  if (surface === 'code' || surface === 'design') {
+    return runtime.sanitizeStatus({
+      ...currentStatus,
+      provider: '',
+      surface: '',
+      chatState: runtime.CHAT_STATES.unsupported,
+      taskAssociated: false,
+    });
+  }
+  if (surface) {
+    return runtime.sanitizeStatus({
+      ...currentStatus,
+      provider: provider.id,
+      surface,
+      chatState: runtime.CHAT_STATES.watching,
+      taskAssociated: false,
+    });
+  }
+  const tabState = tabStates.get(tab.id);
+  const snapshot = tabState && tabState.snapshot;
+  return runtime.sanitizeStatus({
+    ...currentStatus,
+    provider: provider.id,
+    surface: '',
+    chatState: runtime.deriveChatState({
+      supported: true,
+      generating: Boolean(snapshot && snapshot.generating),
+      needsInput: Boolean(snapshot && snapshot.needs_input),
+    }),
+    taskAssociated: false,
+  });
+}
+
+async function initializeRuntime() {
+  await restoreStatus();
+  // Missing/malformed consent is already OFF. A read-then-write default could overwrite a
+  // user's concurrent grant, so initialization never writes either preference.
+  const credentials = await loadCredentials();
+  await persistStatus({
+    ...currentStatus,
+    connectionState: credentials
+      ? runtime.CONNECTION_STATES.connected
+      : runtime.CONNECTION_STATES.disconnected,
+  });
+  await Promise.all([ensureProviderTabs(), synchronizeOpenTabs()]);
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  initializeRuntime().catch(() => {});
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  initializeRuntime().catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message) {
-    return false;
-  }
-  const tabId = sender.tab && sender.tab.id;
-  if (!tabId) {
-    sendResponse({ ok: false, error: 'no tab' });
-    return false;
-  }
+  if (!message || typeof message.type !== 'string') return false;
 
-  if (message.type === 'PAGE_CONSOLE_LOG') {
-    (async () => {
-      if (!(await isDebugLoggingEnabled())) {
-        sendResponse({ ok: true });
-        return;
-      }
-      const creds = await loadCredentials();
-      if (!creds) {
-        sendResponse({ ok: false, error: 'Orchestra not reachable' });
-        return;
-      }
-      const payload = message.payload || {};
-      const tabInfo = await getTabInfo(tabId);
-      await postJson(creds.apiBase, '/api/browser-chats/probe-log', {
-        type: 'console',
-        method: payload.method,
-        text: payload.text,
-        timestamp: payload.timestamp,
-        tabId: tabId,
-        tabTitle: tabInfo.title || '',
-        tabUrl: tabInfo.url || ''
-      }, creds.token);
-      sendResponse({ ok: true });
-    })();
-    return true; // async response
+  if (message.type === 'CHAT_WATCH_GET_STATUS') {
+    statusForActiveTab().then(sendResponse).catch(() => {
+      sendResponse(runtime.sanitizeStatus(currentStatus));
+    });
+    return true;
   }
 
-  // Relayed deep-research frame state (v0.5.15): the sandboxed card iframe cannot reliably use
-  // runtime APIs itself (live-confirmed: a direct port never delivered), so content-dr-frame.js
-  // posts to the parent page and content-chatgpt.js forwards here. Same handler as the direct
-  // port path — both may deliver, the handler is idempotent.
-  if (message.type === 'DR_FRAME_STATE') {
-    handleDrFrameState(tabId, message.payload || {});
-    sendResponse({ ok: true });
-    return false;
+  if (message.type === 'CHAT_WATCH_STATE' || message.type === 'CHAT_WATCH_STREAM_BODY') {
+    const operation = () => message.type === 'CHAT_WATCH_STATE'
+      ? handleStateMessage(message, sender) : handleAssistantContent(message, sender);
+    const tabId = sender.tab?.id;
+    const pending = message.payload?.provider === 'gemini' && Number.isInteger(tabId)
+      ? orderedP29Post(p29ToolQueues, tabId, operation) : operation();
+    pending.then(sendResponse).catch(() => sendResponse({ ok: false, forwarded: false }));
+    return true;
   }
 
-  if (message.type !== 'CHAT_UPDATE') {
-    return false;
-  }
+  return false;
+});
 
-  (async () => {
-    const creds = await loadCredentials();
-    if (!creds) {
-      sendResponse({ ok: false, error: 'Orchestra not reachable' });
-      return;
-    }
-    const p = message.payload || {};
-    const provider = p.provider;
-    if (provider !== 'chatgpt' && provider !== 'claude' && provider !== 'gemini') {
-      sendResponse({ ok: false, error: 'unknown provider' });
-      return;
-    }
-
-    const conversation_id = typeof p.conversation_id === 'string' ? p.conversation_id.trim().toLowerCase() : '';
-    // extension_version lets the wave's preflight warn when the LOADED extension is
-    // stale vs the repo manifest (reload it at chrome://extensions). Read from the
-    // loaded manifest, not hardcoded, so it always reflects what's actually running.
-    let extensionVersion = '';
-    try { extensionVersion = (chrome.runtime.getManifest() || {}).version || ''; } catch (_) { extensionVersion = ''; }
-    const snapshotBody = {
-      tab_id: tabId,
-      provider,
-      conversation_id,
-      extension_version: extensionVersion,
-      url: typeof p.url === 'string' ? p.url : '',
-      title: typeof p.title === 'string' ? p.title : '',
-      last_user_preview: typeof p.last_user_preview === 'string' ? p.last_user_preview : '',
-      generating: !!p.generating,
-      completion_signal: !!p.completion_signal,
-      failure_signal: !!p.failure_signal,
-      failure_reason: typeof p.failure_reason === 'string' ? p.failure_reason : '',
-      activity_summary: typeof p.activity_summary === 'string' ? p.activity_summary : '',
-      // Structural turn anchors for the chatgpt deep-research completion gate (ints or null).
-      latest_turn: Number.isInteger(p.latest_turn) && p.latest_turn >= 0 ? p.latest_turn : null,
-      completion_turn: Number.isInteger(p.completion_turn) && p.completion_turn >= 0 ? p.completion_turn : null,
-      // Deep research in flight (v0.5.10): the in-frame observer's live Stop-research button is the
-      // PRIMARY truth (the parent DOM cannot distinguish a running research from a finished one —
-      // the report renders into the SAME conversation turn and the card iframe persists after
-      // completion). The parent-DOM card mount (live-mount + turn gated, cooldown-guarded below)
-      // remains a secondary arm for the research's opening seconds, before the frame port connects.
-      deep_research_active: drFrameButtonVisibleByTab.get(tabId) === true
-        || (!!p.deep_research_active && !drRecentlyCompleted(conversation_id)),
-      // Raw (ungated) card-iframe visibility — observability only.
-      dr_card_visible: !!p.dr_card_visible,
-      // Whether the parent page has received any relayed message from the in-frame observer on
-      // this page (v0.5.15 diagnostic: separates "frame script never injected" from "buttons not
-      // matched" when the port/relay goes quiet).
-      dr_frame_seen: !!p.dr_frame_seen,
-    };
-    // A visible Stop-research button means the tab is working even though the parent DOM reads
-    // idle (the DR-mode UI shows no stop button outside the sandboxed card iframe).
-    if (snapshotBody.deep_research_active) snapshotBody.generating = true;
-
-    let snapOk = await postJson(creds.apiBase, '/api/browser-chats/snapshot', snapshotBody, creds.token);
-    if (!snapOk) {
-      cachedCreds = null;
-      await chrome.storage.local.remove([STORAGE_KEYS.apiBase, STORAGE_KEYS.token]);
-      const freshCreds = await loadCredentials();
-      if (!freshCreds) {
-        sendResponse({ ok: false, error: 'snapshot rejected' });
-        return;
-      }
-      snapOk = await postJson(freshCreds.apiBase, '/api/browser-chats/snapshot', snapshotBody, freshCreds.token);
-      if (!snapOk) {
-        sendResponse({ ok: false, error: 'snapshot rejected' });
-        return;
-      }
-      creds.apiBase = freshCreds.apiBase;
-      creds.token = freshCreds.token;
-    }
-
-    let prev = tabGenerationState.get(tabId) || { lastGenerating: false, lastConversationId: '' };
-    const convChanged =
-      conversation_id &&
-      prev.lastConversationId &&
-      conversation_id !== prev.lastConversationId;
-    if (convChanged) {
-      prev = { lastGenerating: false, lastConversationId: conversation_id };
-    } else if (conversation_id) {
-      prev = { ...prev, lastConversationId: conversation_id };
-    }
-    const gen = !!p.generating || snapshotBody.deep_research_active;
-    const failed = !!p.failure_signal;
-    const completionSignal = !!p.completion_signal;
-    // chatgpt deep research (armed backstop entry): the intro/ack turn grows response actions that
-    // raise FALSE completion_signal all through the research — and this handler's /complete post
-    // (plus its backstop disarm) would false-clear on it. The report renders into the SAME
-    // conversation turn (turn numbers never advance — v0.5.10 finding), so NO DOM shape can release
-    // the hold: while armed, everything but a failure is held, and done arrives exclusively via
-    // completeChatgptDrNow (the post-end fast complete on the report-render burst, or the 240s
-    // quiescence backstop).
-    let drHold = false;
-    if (provider === 'chatgpt') {
-      // Arm from the composed deep_research_active (port button, or the gated card mount): engages
-      // the hold from the FIRST snapshot, without needing to win the first-call_mcp race.
-      if (snapshotBody.deep_research_active) {
-        const entry = getDrEntry(tabId, conversation_id);
-        entry.armed = true;
-        entry.corroborated = true; // debounced heuristic or button seen in-frame — real evidence
-        entry.lastActivityMs = Date.now();
-        drBackstopByTab.set(tabId, entry);
-        syncKeepAlive().catch(() => {});
-        if (conversation_id && entry.inFlightPostedFor !== conversation_id) {
-          entry.inFlightPostedFor = conversation_id;
-          postChatgptDrInFlightSignal(tabId, conversation_id).catch(() => {});
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (typeof changeInfo.url === 'string') {
+    const report = chatGptReports.get(tabId);
+    if (report && runtime.providerFromUrl(changeInfo.url)?.id === report.provider) {
+      const next = effortRoute(report.provider, changeInfo.url);
+      if (!next || next.conversationId !== report.conversationId
+          || (report.routeUrl && !sameEffortRoute(report.provider, next.url, report.routeUrl))) {
+        if (report.provider === 'claude' && runtime.claudeWebSurfaceFromUrl(changeInfo.url)) {
+          clearChatRowIfLeft(tabId, changeInfo.url).catch(() => {});
+        } else {
+          chatGptReports.delete(tabId);
+          tabStates.delete(tabId);
+          queueChatGptTabPost(tabId, async () => {
+            const delivery = await deliver('/api/browser-chats/tab-closed', { tab_id: tabId });
+            if (delivery.ok) await forgetChatGptEffort(tabId);
+          }).catch(() => {});
         }
       }
-      const drEntry = drBackstopByTab.get(tabId);
-      if (drEntry && drEntry.armed) {
-        if (drEntry.baselineTurn == null && Number.isInteger(p.latest_turn) && p.latest_turn >= 0) {
-          drEntry.baselineTurn = p.latest_turn; // diagnostic anchor (kept for recordings/replay)
-        }
-        if (!failed) {
-          drHold = true; // research armed: neither the intro completion nor a bare gen flicker may clear
-        }
+    } else {
+      if (!report && !tabStates.has(tabId) && !runtime.claudeWebSurfaceFromUrl(changeInfo.url)) {
+        // A navigation can also wake a worker whose page and in-memory row were suspended.
+        // Reserve the tab lane before a new provider report can replace the old ChatGPT row.
+        queueChatGptTabPost(tabId, async () => {
+          if (closedTabs.has(tabId)) return;
+          let served;
+          try { served = (await chrome.storage.session.get(servedEffortKey(tabId)))[servedEffortKey(tabId)]; }
+          catch (_) { return; }
+          if (!served?.effort || !['chatgpt', 'claude'].includes(served.provider) || served.tab_id !== tabId
+              || sameEffortRoute(served.provider, await currentTabUrl(tabId), served.url)) return;
+          const current = tabStates.get(tabId)?.snapshot;
+          if (current && current.provider !== served.provider) return;
+          const delivery = await deliver('/api/browser-chats/tab-closed', { tab_id: tabId });
+          if (delivery.ok) await forgetChatGptEffort(tabId);
+        }).catch(() => {});
       }
+      clearChatRowIfLeft(tabId, changeInfo.url).catch(() => {});
     }
-    const shouldNotifyComplete =
-      !drHold &&
-      !!conversation_id &&
-      (failed || completionSignal ||
-        // Bare falling edge: HELD while the research-card iframe is on the page (v0.5.15). The DR
-        // intro ends with a gen falling edge ~5s in, BEFORE any arm can engage (observed live: the
-        // card mounts just ahead of the edge) — completing on it false-cleared the watch at the
-        // countdown. Real dones on card-bearing pages still clear via completion_signal (follow-up
-        // turns grow response actions), and completed-page loads have no falling edge at all.
-        (prev.lastGenerating && !gen && !(provider === 'chatgpt' && p.dr_card_visible)));
-    if (shouldNotifyComplete) {
-      clearChatgptDrBackstop(tabId); // the DOM path cleared it — don't let the backstop re-fire later
-      await postJson(
-        creds.apiBase,
-        '/api/browser-chats/complete',
-        { provider, conversation_id },
-        creds.token
-      );
-    }
-    tabGenerationState.set(tabId, { lastGenerating: gen, lastConversationId: prev.lastConversationId || conversation_id });
-    // Keepalive: hold the worker through the turn while generating; release it once the turn is done.
-    if (gen && !prev.lastGenerating) { await setGenInFlight(tabId, true); syncKeepAlive().catch(() => {}); }
-    else if (!gen && (prev.lastGenerating || shouldNotifyComplete)) { await setGenInFlight(tabId, false); syncKeepAlive().catch(() => {}); }
-    sendResponse({ ok: true });
-  })();
+  }
+  if (changeInfo.status !== 'complete') return;
+  ensureTabRuntime({ ...tab, id: tabId }).catch(() => {});
+});
 
+chrome.tabs.onRemoved.addListener((tabId) => {
+  closedTabs.add(tabId);
+  chatGptReports.delete(tabId);
+  tabStates.delete(tabId);
+  chatRowsCleared.delete(tabId);
+  queueChatGptTabPost(tabId, async () => {
+    await deliver('/api/browser-chats/tab-closed', { tab_id: tabId });
+    await forgetChatGptEffort(tabId);
+    await forgetCowork(tabId);
+  }).catch(() => {});
+});
+chrome.tabs.onCreated?.addListener(tab => {
+  if (!Number.isInteger(tab?.id)) return;
+  closedTabs.delete(tab.id);
+  queueChatGptTabPost(tab.id, async () => {
+    await forgetChatGptEffort(tab.id);
+    await forgetCowork(tab.id);
+  }).catch(() => {});
+});
+
+// A claude.ai page address without its query or fragment, for Design and Cowork alike.
+// Those belong to the page and can name what is open (Design adds `?file=<file name>`); Orchestra
+// identifies a task by origin and path only. The relay strips them first; this is the second check.
+function claudePageAddress(raw) {
+  try {
+    const url = new URL(String(raw || ''));
+    return url.origin + url.pathname;
+  } catch (_) {
+    return '';
+  }
+}
+// ── Claude Design ────────────────────────────────────────────────────────────────────────────
+const coworkPostQueues = new Map();
+function designProjectFromPage(raw) {
+  try { const u = new URL(raw); return u.origin === 'https://claude.ai'
+    ? u.pathname.match(/^\/design\/p\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/?$/i)?.[1].toLowerCase() || '' : '';
+  } catch { return ''; }
+}
+const p29MetadataQueues = new Map(), p29ToolQueues = new Map(), p29ToolOwners = new Map();
+// Exact captured Design owner withdrawals fence already-running posts as soon as
+// ingress is validated. The final clamp is synchronous after the last await.
+const designChildRetirements = new Map();
+let designChildRetirementOverflowUntil = 0;
+function designChildRetirementKey(p){return JSON.stringify([p.tab_id,designChildAuthority.tuple(p)]);}
+function fenceDesignChildPacket(p){
+  const retired=designChildRetirements.get(designChildRetirementKey(p));
+  if(p.source_available&&(retired?.source||Date.now()<=designChildRetirementOverflowUntil))return null;
+  return designChildWire.normalize({...p,stream_optin:p.stream_optin&&!retired?.body,metadata_enabled:p.metadata_enabled&&!retired?.metadata,
+    ...(retired?.response?{response_source_available:false}:{})},{tab:true});
+}
+function orderedP29Post(queues, tabId, operation) {
+  if (queues.size > 200 && !queues.has(tabId)) return Promise.resolve({ ok: false, error: 'Source queue full' });
+  const previous = queues.get(tabId) || Promise.resolve();
+  const pending = previous.catch(() => {}).then(operation); queues.set(tabId, pending);
+  pending.finally(() => { if (queues.get(tabId) === pending) queues.delete(tabId); }).catch(() => {});
+  return pending;
+}
+
+chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
+  if(message?.type!=='CLAUDE_BROWSER_LIMITS')return false;
+  const tabId=sender.tab?.id,p=claudeToolSignals?.normalizeLimitPacket({...message.payload,tab_id:tabId},{requireTab:true});
+  if(sender.frameId!==0||!p||claudeToolSignals.pageId(sender.tab?.url||sender.url)!==p.conversation_id){sendResponse({ok:false,error:'Exact native quota source required'});return false;}
+  const capturedEpoch=designMetadataConsentEpoch;
+  orderedP29Post(p29MetadataQueues,tabId,async()=>{
+    let tab;try{tab=await chrome.tabs.get(tabId);}catch(_){return{ok:false};}
+    if(closedTabs.has(tabId)||claudeToolSignals.pageId(tab?.url)!==p.conversation_id)return{ok:false};
+    let body=await currentMetadataAuthority(tabId,p);if(!body)return{ok:false};
+    const delivery=await deliver('/api/browser-chats/claude-limits',body,{designMetadataConsentEpoch:capturedEpoch});return{ok:delivery.ok};
+  }).then(sendResponse,()=>{try{sendResponse({ok:false});}catch(_){}});return true;
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type !== 'CLAUDE_BROWSER_TOOLS') return false;
+  const tabId = sender.tab?.id, contentEpoch = designBodyConsentEpoch;
+  const payload = claudeToolSignals?.normalizePacket({ ...message.payload, tab_id: tabId }, { requireTab: true });
+  const owner = p29ToolOwners.get(tabId), lost = payload && !payload.stream_optin;
+  if (sender.frameId !== 0 || !payload || lost && (!owner || owner.conversation_id !== payload.conversation_id
+      || owner.source_epoch !== payload.source_epoch || owner.request_id !== payload.request_id)
+      || !lost && claudeToolSignals.pageId(sender.tab?.url || sender.url) !== payload.conversation_id) {
+    sendResponse({ ok: false, error: 'Invalid exact Claude tool source' }); return false;
+  }
+  orderedP29Post(p29ToolQueues, tabId, async () => {
+    let current; try { current = await chrome.tabs.get(tabId); } catch (_) { return { ok: false }; }
+    if (!lost && claudeToolSignals.pageId(current?.url) !== payload.conversation_id) return { ok: false, error: 'Claude chat changed' };
+    if (Date.now() - payload.t > 75000 || payload.t - Date.now() > 2000) return { ok: false, error: 'Expired native tool frame' };
+    const body = { ...payload, source_available: payload.stream_optin && payload.source_available };
+    if (!lost) { p29ToolOwners.delete(tabId); p29ToolOwners.set(tabId, { conversation_id: payload.conversation_id,
+      source_epoch: payload.source_epoch, request_id: payload.request_id }); while (p29ToolOwners.size > 200) p29ToolOwners.delete(p29ToolOwners.keys().next().value); }
+    const result = await deliver('/api/browser-chats/claude-tools', body, { timeoutMs: CLAUDE_WEB_TIMEOUT_MS, toolBodyConsentEpoch: contentEpoch }); return { ok: result.ok };
+  }).then(sendResponse, () => { try { sendResponse({ ok: false }); } catch (_) {} });
   return true;
 });
 
-// Web request monitoring to detect Gemini background generation completion
-const geminiFilter = { urls: ["https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate*"] };
+// ── Claude Cowork in the browser ─────────────────────────────────────────────────────────────
 
-async function handleGeminiStreamComplete(details) {
-  const tabId = details.tabId;
-  if (!tabId) return;
-
-  const state = tabGenerationState.get(tabId);
-  if (!state || !state.lastGenerating) {
-    return;
-  }
-
-  // Set state to not generating immediately to avoid duplicate notifications
-  state.lastGenerating = false;
-  tabGenerationState.set(tabId, state);
-  setGenInFlight(tabId, false); syncKeepAlive().catch(() => {}); // turn done — release the keepalive hold
-
-  const creds = await loadCredentials();
-  if (!creds) return;
-
-  // Retrieve the tab to parse conversation_id from its URL
-  chrome.tabs.get(tabId, (tab) => {
-    if (chrome.runtime.lastError || !tab || !tab.url) {
-      // Fallback to last known conversation ID from state
-      if (state.lastConversationId) {
-        postJson(
-          creds.apiBase,
-          '/api/browser-chats/complete',
-          { provider: 'gemini', conversation_id: state.lastConversationId },
-          creds.token
-        );
-      }
-      return;
-    }
-
-    try {
-      const url = new URL(tab.url);
-      const match = url.pathname.match(/\/app\/([^/?#]+)/i);
-      const conversationId = match ? match[1].toLowerCase() : state.lastConversationId;
-      if (conversationId) {
-        postJson(
-          creds.apiBase,
-          '/api/browser-chats/complete',
-          { provider: 'gemini', conversation_id: conversationId },
-          creds.token
-        );
-      }
-    } catch (_) {
-      if (state.lastConversationId) {
-        postJson(
-          creds.apiBase,
-          '/api/browser-chats/complete',
-          { provider: 'gemini', conversation_id: state.lastConversationId },
-          creds.token
-        );
-      }
-    }
-  });
+async function currentCoworkPermissionAuthority(tabId, payload) {
+  const normalized=coworkSignals?.normalizeChildPermissionPacket({...payload,tab_id:tabId},{requireTab:true});
+  if(!normalized||closedTabs.has(tabId))return null;
+  const flags=await chrome.storage.local.get(runtime.SEND_METADATA_KEY);
+  const url=await currentTabUrl(tabId);
+  if(closedTabs.has(tabId)||url!==normalized.url||coworkSignals.pageSessionId(url)!==normalized.session_id
+    ||runtime.isMetadataEnabled(flags)!==normalized.metadata_consent)return null;
+  // The isolated document read is last: no awaited tab/config work follows it.
+  let current;
+  try {current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_METADATA_SOURCE'},{frameId:0},value=>{
+    try{resolve(chrome.runtime.lastError?null:value);}catch(_){resolve(null);}
+  }));}catch(_){return null;}
+  if(closedTabs.has(tabId)||!current||Object.keys(current).some(k=>!['metadata_consent','metadata_source_epoch','page_url'].includes(k))
+    ||current.metadata_consent!==normalized.metadata_consent||current.metadata_source_epoch!==normalized.metadata_source_epoch
+    ||current.page_url!==normalized.url||coworkSignals.pageSessionId(current.page_url)!==normalized.session_id)return null;
+  return normalized;
 }
 
-chrome.webRequest.onCompleted.addListener(handleGeminiStreamComplete, geminiFilter);
-chrome.webRequest.onErrorOccurred.addListener(handleGeminiStreamComplete, geminiFilter);
-
-// Web request monitoring to detect Claude background generation completion
-const claudeFilter = { urls: ["https://claude.ai/api/organizations/*/chat_conversations/*/completion*"] };
-
-async function handleClaudeStreamComplete(details) {
-  const tabId = details.tabId;
-  if (!tabId) return;
-
-  const state = tabGenerationState.get(tabId);
-  if (!state || !state.lastGenerating) {
-    return;
-  }
-
-  // Set state to not generating immediately to avoid duplicate notifications
-  state.lastGenerating = false;
-  tabGenerationState.set(tabId, state);
-  setGenInFlight(tabId, false); syncKeepAlive().catch(() => {}); // turn done — release the keepalive hold
-
-  const creds = await loadCredentials();
-  if (!creds) return;
-
-  // Extract conversation ID from request URL
-  try {
-    const urlStr = details.url || '';
-    const match = urlStr.match(/https:\/\/claude\.ai\/api\/organizations\/[^/]+\/chat_conversations\/([^/]+)\/completion/i);
-    const conversationId = match ? match[1].toLowerCase() : state.lastConversationId;
-    if (conversationId) {
-      postJson(
-        creds.apiBase,
-        '/api/browser-chats/complete',
-        { provider: 'claude', conversation_id: conversationId },
-        creds.token
-      );
-    }
-  } catch (err) {
-    console.debug('[chat-watch] failed to parse Claude completion URL', err);
-    if (state.lastConversationId) {
-      postJson(
-        creds.apiBase,
-        '/api/browser-chats/complete',
-        { provider: 'claude', conversation_id: state.lastConversationId },
-        creds.token
-      );
-    }
-  }
+async function currentCoworkQueryLimitAuthority(tabId, payload) {
+  const normalized=coworkSignals?.normalizeQueryLimitPacket({...payload,tab_id:tabId},{requireTab:true});
+  if(!normalized||closedTabs.has(tabId))return null;
+  const flags=await chrome.storage.local.get(runtime.SEND_METADATA_KEY);
+  const url=await currentTabUrl(tabId);
+  if(closedTabs.has(tabId)||url!==normalized.url||coworkSignals.pageSessionId(url)!==normalized.session_id
+    ||runtime.isMetadataEnabled(flags)!==normalized.metadata_consent)return null;
+  // The isolated document read is last: no awaited tab/config work follows it.
+  let current;
+  try {current=await new Promise(resolve=>chrome.tabs.sendMessage(tabId,{type:'CHAT_WATCH_METADATA_SOURCE'},{frameId:0},value=>{
+    try{resolve(chrome.runtime.lastError?null:value);}catch(_){resolve(null);}
+  }));}catch(_){return null;}
+  if(closedTabs.has(tabId)||!current||Object.keys(current).some(k=>!['metadata_consent','metadata_source_epoch','page_url'].includes(k))
+    ||current.metadata_consent!==normalized.metadata_consent||current.metadata_source_epoch!==normalized.metadata_source_epoch
+    ||current.page_url!==normalized.url||coworkSignals.pageSessionId(current.page_url)!==normalized.session_id)return null;
+  return normalized;
 }
-
-chrome.webRequest.onCompleted.addListener(handleClaudeStreamComplete, claudeFilter);
-chrome.webRequest.onErrorOccurred.addListener(handleClaudeStreamComplete, claudeFilter);
-
-// Claude deep-research detection. A DR turn polls a task-status endpoint; the FIRST such request
-// fires ~0.7s before any status body and before the initial-ack DOM flicker (a bare generating:false
-// that would otherwise false-complete the watch). Flag "deep-research in flight" on that first
-// request so the server suppresses the flicker (see lib/browser_chat.js shouldCompleteBrowserChatWatch).
-// We emit a synthetic, non-terminal `task_status:active` stream signal — the same channel the body
-// sniffer uses — and dedupe to one per tab (re-armed when the task completes).
-const claudeTaskStatusFilter = { urls: ["https://claude.ai/api/organizations/*/chat_conversations/*/task/wf-*/status*"] };
-const CLAUDE_TASK_STATUS_URL_RE = /\/chat_conversations\/([^/]+)\/task\/wf-[^/]+\/status/i;
-const claudeDeepResearchFlaggedTabs = new Set();
-
-async function handleClaudeTaskStatusRequest(details) {
-  const tabId = details.tabId;
-  if (!tabId || claudeDeepResearchFlaggedTabs.has(tabId)) return;
-  const match = String(details.url || '').match(CLAUDE_TASK_STATUS_URL_RE);
-  const conversationId = match ? match[1].toLowerCase() : '';
-  if (!conversationId) return;
-  claudeDeepResearchFlaggedTabs.add(tabId);
-  const creds = await loadCredentials();
-  if (!creds) return;
-  postJson(
-    creds.apiBase,
-    '/api/browser-chats/stream-signal',
-    { tab_id: tabId, provider: 'claude', conversation_id: conversationId,
-      marker: 'task_status:active', endpoint: 'chat_conversations/task_status', method: 'GET' },
-    creds.token
-  );
-}
-
-chrome.webRequest.onBeforeRequest.addListener(handleClaudeTaskStatusRequest, claudeTaskStatusFilter);
-
-// ── ChatGPT deep-research quiescence backstop ───────────────────────────────
-// ChatGPT deep-research has NO terminal "done" request: the research runs as a loop of
-// `ecosystem/call_mcp` tool calls + `f/conversation` streams, then simply stops. Foreground (and a
-// backgrounded tab whose DOM stays live) the completion_signal snapshot clears the watch — but if the
-// tab's DOM is throttled while hidden there is no done signal at all. This backstop watches the
-// research's own NETWORK activity (which `chrome.webRequest` sees regardless of tab focus, as long as
-// the worker is alive — see the keepalive) and, once it has been QUIET for DR_QUIESCENCE_MS, posts
-// /complete. It is purely additive: /complete is idempotent, so when the DOM path already cleared the
-// task this is a no-op; it only rescues the throttled-DOM case. `call_mcp` is the arm signal (it fires
-// on deep-research turns only — 0 on a standard chat). The quiet window must exceed the largest
-// mid-research "thinking" gap (~73s observed) so a pause isn't mistaken for done; 120s leaves margin.
-const chatgptResearchFilter = {
-  urls: [
-    // The research's own work: tool calls + the streaming reply. NOT the `/conversation/{id}` fetch or
-    // `/conversations` list (housekeeping) — those would wrongly keep resetting the quiet window.
-    "https://chatgpt.com/backend-api/ecosystem/call_mcp*",
-    "https://chatgpt.com/backend-api/f/conversation*",
-    "https://chat.openai.com/backend-api/ecosystem/call_mcp*",
-    "https://chat.openai.com/backend-api/f/conversation*",
-  ],
-};
-// Must exceed BOTH the largest mid-research thinking gap (~73s observed) AND the silent
-// report-writing gap after the LAST call_mcp (the model writes the final report over a channel
-// webRequest cannot see; ~140s observed between the last call_mcp and the DOM completion
-// snapshot). At 120s the backstop fired mid-writing — marking the research done ~20s+ before the
-// report actually landed, and ahead of the accurate DOM clear on a visible tab. 240s lets the DOM
-// path win whenever the tab is visible; a hidden tab clears late-but-correct.
-const DR_QUIESCENCE_MS = 240000;
-
-function isChatgptDeepResearchArm(url) {
-  // call_mcp fires only on deep-research turns (a standard chat makes none).
-  return /\/backend-api\/ecosystem\/call_mcp/i.test(String(url || ''));
-}
-
-// Evidence gate (v0.5.9): isolated `call_mcp` requests occur on IDLE deep-research conversation
-// tabs (observed live 2026-07-03: one lone burst every ~15min on a hidden idle tab — each armed
-// the backstop and produced a spurious task_completed + /complete cycle 240s later). A lone burst
-// must therefore never complete anything. Research evidence counts as real when it is either
-//   - CORROBORATED: the parent DOM saw the research card (deep_research_active snapshot) or the
-//     in-frame observer saw the Stop-research button (port) — set on those arms; or
-//   - SUSTAINED: enough research-endpoint events over enough time. A real research is chatty
-//     (dozens of call_mcp + stream completions over minutes); an idle keepalive is 1-3 requests
-//     in a couple of seconds.
-// An entry lacking both silently disarms after the quiet window (no task_completed, no /complete),
-// and its in-flight `task_status:active` post is deferred until the gate passes (the card arm
-// covers the research's opening seconds, where the false clears live).
-const DR_EVIDENCE_MIN_EVENTS = 3;
-const DR_EVIDENCE_MIN_SPAN_MS = 15000;
-// Bursts separated by more than this are separate evidence windows (idle DR pages emit lone
-// call_mcp bursts ~15min apart; a page load fires one or two).
-const DR_BURST_RESET_GAP_MS = 60000;
-
-function drEvidenceQualifies(entry) {
-  if (!entry) return false;
-  if (entry.corroborated || entry.evidenceLatched) return true;
-  const span = (entry.lastActivityMs || 0) - (entry.firstActivityMs || entry.lastActivityMs || 0);
-  return (entry.eventCount || 0) >= DR_EVIDENCE_MIN_EVENTS && span >= DR_EVIDENCE_MIN_SPAN_MS;
-}
-
-// Fetch (or refresh) a tab's backstop entry with EVIDENCE ISOLATION (v0.5.13): counters must never
-// accumulate across conversations or across well-separated bursts. Observed live: flipping through
-// five completed research pages summed each load's lone call_mcp into one tab-level counter until
-// "sustained" passed and every subsequent page-open posted a spurious arm. A conversation change
-// discards the entry outright; a >60s quiet gap resets the counting window (the latch below
-// preserves a mid-research qualification across genuine thinking gaps, which run up to ~107s).
-function getDrEntry(tabId, conversationId) {
-  let entry = drBackstopByTab.get(tabId) || null;
-  if (entry && conversationId && entry.conversationId && entry.conversationId !== conversationId) {
-    entry = null; // SPA-navigated to a different conversation — old evidence does not transfer
-  }
-  if (entry && !entry.corroborated && !entry.evidenceLatched
-      && entry.lastActivityMs && Date.now() - entry.lastActivityMs > DR_BURST_RESET_GAP_MS) {
-    entry.eventCount = 0;
-    entry.firstActivityMs = 0;
-  }
-  if (!entry) entry = { lastActivityMs: 0, conversationId: '', armed: false };
-  if (conversationId && !entry.conversationId) entry.conversationId = conversationId;
-  return entry;
-}
-
-function noteChatgptResearchActivity(details) {
-  const tabId = details.tabId;
-  if (!tabId || details.method === 'OPTIONS') return;
-  const arm = isChatgptDeepResearchArm(details.url);
-  if (!arm && !drBackstopByTab.has(tabId)) return;
-  // A plain f/conversation completion with no DR turn in progress is a STANDARD chat — ignore it so we
-  // never arm (or even allocate) for non-deep-research. Only `call_mcp` starts a DR turn.
-  const state = tabGenerationState.get(tabId);
-  const priorEntry = drBackstopByTab.get(tabId);
-  const conversationId = (state && state.lastConversationId) || (priorEntry && priorEntry.conversationId) || '';
-  // Missing mapping (worker restarted mid-research): recover from the tab URL in the background —
-  // the research loop is chatty, so the next event finds it populated (v0.5.18).
-  if (!conversationId) resolveTabConversationId(tabId).catch(() => {});
-  const entry = getDrEntry(tabId, conversationId);
-  if (!arm && !entry.armed && !entry.eventCount) {
-    drBackstopByTab.delete(tabId); // cid-change discarded the old entry and this event can't start one
-    return;
-  }
-  entry.lastActivityMs = Date.now(); // any research activity resets the quiet window
-  if (!entry.firstActivityMs) entry.firstActivityMs = entry.lastActivityMs;
-  entry.eventCount = (entry.eventCount || 0) + 1;
-  if (arm) entry.armed = true;
-  // Latch a within-window qualification so a genuine research's long thinking gaps (up to ~107s
-  // observed) can't un-qualify it before the quiet-window completion check runs.
-  if (drEvidenceQualifies(entry)) entry.evidenceLatched = true;
-  drBackstopByTab.set(tabId, entry);
-  if (entry.armed) syncKeepAlive().catch(() => {}); // keep the worker warm through the quiet window
-  // Post-end fast complete (v0.5.7): the in-frame observer saw the research UI end
-  // (entry.researchEndedMs); the next research-endpoint COMPLETION after a short guard is the
-  // report-render burst (observed: the final call_mcp burst lands ~1s before the report's DOM
-  // completion snapshot). Complete on it — idempotent with the DOM turn-gate path, and minutes
-  // ahead of the 240s quiescence backstop for a HIDDEN tab. `statusCode != null` gates to
-  // onCompleted events (the onBeforeRequest arm listener carries none). The guard skips the
-  // frame-teardown's own trailing requests, so a canceled research's teardown can't read as the
-  // report; a cancel also deletes the entry via the stop_conversation → /cancel path.
-  const POST_END_BURST_GUARD_MS = 5000;
-  if (entry.armed && entry.researchEndedMs
-      && details.statusCode != null
-      && Date.now() - entry.researchEndedMs > POST_END_BURST_GUARD_MS) {
-    completeChatgptDrNow(tabId, entry).catch(() => {});
-  }
-  // Evidence-gated in-flight post → tell the server the research is IN FLIGHT (findings §3.6).
-  // `task_status:active` is the same structural marker claude's task-status poll produces; the
-  // store suppresses bare generating:false + completion clears while it is set (lib/browser_chat.js
-  // shouldCompleteBrowserChatWatch). Deferred until the evidence gate passes so an idle tab's lone
-  // call_mcp burst never marks a conversation in-flight; the card/port arms (corroborated) post
-  // their own signal and cover the research's opening seconds.
-  if (entry.armed && conversationId && drEvidenceQualifies(entry) && entry.inFlightPostedFor !== conversationId) {
-    entry.inFlightPostedFor = conversationId;
-    postChatgptDrInFlightSignal(tabId, conversationId).catch(() => {});
-  }
-}
-
-async function postChatgptDrInFlightSignal(tabId, conversationId) {
-  const creds = await loadCredentials();
-  if (!creds) return;
-  await postJson(creds.apiBase, '/api/browser-chats/stream-signal', {
-    tab_id: tabId,
-    provider: 'chatgpt',
-    conversation_id: conversationId,
-    turn_id: '',
-    marker: 'task_status:active',
-    endpoint: 'ecosystem/call_mcp',
-    method: 'POST',
-    t: Date.now(),
-  }, creds.token);
-}
-
-chrome.webRequest.onCompleted.addListener(noteChatgptResearchActivity, chatgptResearchFilter);
-// ALSO arm on request START for call_mcp: the first call_mcp can run for seconds, and the false
-// early clear it must suppress happens within ~5s of research start — onCompleted alone can lose
-// that race (findings §3.6). f/conversation stays onCompleted-only (its completion is the signal).
-chrome.webRequest.onBeforeRequest.addListener(noteChatgptResearchActivity, {
-  urls: [
-    "https://chatgpt.com/backend-api/ecosystem/call_mcp*",
-    "https://chat.openai.com/backend-api/ecosystem/call_mcp*",
-  ],
-});
-
-// Complete a chatgpt deep research NOW: disarm, then post the task_completed edge FIRST (drops the
-// server's DR in-flight flag — which holds DOM completion clears for chatgpt, see
-// lib/browser_chat.js — and records the done edge for replay, mirroring claude), then /complete
-// (idempotent with the DOM path that unblocks once the flag is down). Shared by the quiescence
-// backstop and the post-end fast complete.
-async function completeChatgptDrNow(tabId, entry) {
-  drBackstopByTab.delete(tabId);
-  const conversationId = (entry && entry.conversationId) || (await resolveTabConversationId(tabId));
-  if (!conversationId) return;
-  const state = tabGenerationState.get(tabId);
-  // The completed page keeps its card iframe visible — suppress snapshot-side re-arms for this
-  // conversation so the completion can't cycle arm→complete (port/network arms stay exempt).
-  drRecentlyCompletedByCid.set(conversationId, Date.now());
-  if (state) { state.lastGenerating = false; tabGenerationState.set(tabId, state); }
-  const creds = await loadCredentials();
-  if (!creds) return;
-  await postJson(creds.apiBase, '/api/browser-chats/stream-signal', {
-    tab_id: tabId,
-    provider: 'chatgpt',
-    conversation_id: conversationId,
-    turn_id: '',
-    marker: 'task_completed',
-    endpoint: 'ecosystem/call_mcp',
-    method: 'POST',
-    t: Date.now(),
-  }, creds.token);
-  await postJson(creds.apiBase, '/api/browser-chats/complete', { provider: 'chatgpt', conversation_id: conversationId }, creds.token);
-  syncKeepAlive().catch(() => {}); // may now be able to let the worker sleep again
-}
-
-// Fire /complete for any armed deep-research tab whose research activity has been quiet long enough.
-// Called from the keepalive alarm (so it runs even when the worker would otherwise have idled).
-async function checkChatgptDrQuiescence() {
-  const now = Date.now();
-  for (const [tabId, entry] of [...drBackstopByTab.entries()]) {
-    if (!entry.armed) continue;
-    if (now - entry.lastActivityMs < DR_QUIESCENCE_MS) continue;
-    // Evidence gate: an idle tab's lone call_mcp burst arms an entry but must not complete anything
-    // when it goes quiet — silently disarm instead (no task_completed, no /complete). See
-    // drEvidenceQualifies.
-    if (!drEvidenceQualifies(entry)) {
-      drBackstopByTab.delete(tabId);
-      continue;
-    }
-    // Freeze guard (v0.5.18): Chrome freezes/discards long-hidden tabs — a frozen page makes NO
-    // client requests, so its silence is NOT research quiescence. Keep the entry armed and wait;
-    // on thaw the frame observer's ended edge (or genuine post-thaw quiet) finishes the job.
-    const tab = await new Promise((resolve) => {
-      chrome.tabs.get(tabId, (t) => { try { void chrome.runtime.lastError; } catch (_) {} resolve(t || null); });
-    });
-    if (tab && (tab.discarded || tab.frozen)) continue;
-    await completeChatgptDrNow(tabId, entry);
-  }
-  syncKeepAlive().catch(() => {}); // may now be able to let the worker sleep again
-}
-
-// ── Deep-research frame port (v0.5.7) ───────────────────────────────────────
-// content-dr-frame.js runs INSIDE the cross-origin research-card iframe (the parent page cannot
-// see into it) and relays the "Stop research" button's visibility over this port — the only live
-// research-running/ended signal ChatGPT exposes. Visibility works like a heartbeat (arms the
-// backstop + resets its quiet window); the button-GONE edge (or the frame tearing down) marks the
-// research UI ended, which never completes by itself — the report may still be writing on an
-// invisible channel — but enables the post-end fast complete in noteChatgptResearchActivity.
-chrome.runtime.onConnect.addListener((framePort) => {
-  if (!framePort || framePort.name !== 'chat-watch-dr-frame') return;
-  const senderTab = framePort.sender && framePort.sender.tab;
-  const tabId = senderTab && Number.isInteger(senderTab.id) ? senderTab.id : null;
-  if (tabId == null) { try { framePort.disconnect(); } catch (_) {} return; }
-  framePort.onMessage.addListener((msg) => handleDrFrameState(tabId, msg));
-  framePort.onDisconnect.addListener(() => handleDrFrameGone(tabId));
-});
-
-// Diagnostic: last boot beacon per tab — proves the in-frame script injected at all.
-const drFrameBootByTab = new Map();
-
-// Recover a tab's conversation id from its URL when the in-memory mapping is missing. An MV3
-// worker restart wipes tabGenerationState, and a hidden tab posts no snapshots to rebuild it —
-// live-observed (v0.5.18): an entire backgrounded research ran end-to-end with EVERY signal path
-// muted by empty-cid guards. chrome.tabs.get works regardless of visibility or freeze.
-async function resolveTabConversationId(tabId) {
-  const state = tabGenerationState.get(tabId);
-  if (state && state.lastConversationId) return state.lastConversationId;
-  const tab = await new Promise((resolve) => {
-    chrome.tabs.get(tabId, (t) => { try { void chrome.runtime.lastError; } catch (_) {} resolve(t || null); });
-  });
-  const m = String((tab && tab.url) || '').match(/\/c\/([0-9a-f][0-9a-f-]*)/i);
-  const cid = m ? m[1].toLowerCase() : '';
-  if (cid) tabGenerationState.set(tabId, { ...(state || { lastGenerating: false }), lastConversationId: cid });
-  return cid;
-}
-
-// Shared handler for deep-research frame state, whether it arrives over the direct port or the
-// parent-page postMessage relay (both may deliver the same state — every branch is idempotent).
-// Async: resolves the conversation id from the tab URL first, so a worker-restart can't mute the
-// signal paths (see resolveTabConversationId).
-async function handleDrFrameState(tabId, msg) {
-  if (!msg) return;
-  if (msg.event === 'dr_frame_boot') {
-    drFrameBootByTab.set(tabId, { t: Date.now(), buttons: msg.buttons | 0 });
-    return;
-  }
-  // The user clicked "Stop research" inside the frame (v0.5.17). Remember it: the ended edge that
-  // follows is a CANCEL, not a done — a clicked stop and a natural finish are otherwise
-  // indistinguishable (both end with the button vanishing + trailing tool-call completions, and a
-  // stop's drain passed the burst guard as a false done, live-confirmed).
-  if (msg.event === 'dr_frame_stop_click') {
-    const cid = await resolveTabConversationId(tabId);
-    const entry = getDrEntry(tabId, cid);
-    entry.stopClickedMs = Date.now();
-    drBackstopByTab.set(tabId, entry);
-    return;
-  }
-  if (msg.event !== 'dr_frame_state') return;
-  {
-    const entry = getDrEntry(tabId, await resolveTabConversationId(tabId));
-    // PENDING (v0.5.14): the post-send countdown card (Start button, ~60s timer). It auto-starts
-    // when the timer expires, so the correct state is WORKING even before the research runs — and
-    // even with the tab backgrounded. Pending arms exactly like running; only the running phase
-    // sets researchUiActive (the ended-edge/fast-complete semantics belong to the Stop button).
-    const pending = !!msg.start_visible && !msg.stop_visible;
-    if (msg.stop_visible || pending) {
-      drFrameButtonVisibleByTab.set(tabId, true);
-      entry.armed = true;
-      entry.corroborated = true; // the in-frame observer sees a phase button — real research
-      if (msg.stop_visible) {
-        entry.researchUiActive = true;
-        entry.researchPending = false;
-        // A stop click that didn't take (button still alive seconds later) is stale — forget it.
-        if (entry.stopClickedMs && Date.now() - entry.stopClickedMs > 3000) entry.stopClickedMs = 0;
-      } else {
-        entry.researchPending = true;
-      }
-      entry.researchEndedMs = 0; // (re)pending/running — clears a stale end edge
-      entry.lastActivityMs = Date.now();
-      drBackstopByTab.set(tabId, entry);
-      syncKeepAlive().catch(() => {});
-      if (entry.conversationId && entry.inFlightPostedFor !== entry.conversationId) {
-        entry.inFlightPostedFor = entry.conversationId;
-        postChatgptDrInFlightSignal(tabId, entry.conversationId).catch(() => {});
-      }
-    } else if (entry.researchUiActive && !entry.researchEndedMs) {
-      drFrameButtonVisibleByTab.set(tabId, false);
-      // Ended edge after a recent stop CLICK = user cancel: post /cancel and retire the entry so
-      // neither the fast complete nor the backstop can mark the canceled research done.
-      if (entry.stopClickedMs && Date.now() - entry.stopClickedMs < 30000) {
-        drBackstopByTab.delete(tabId);
-        if (entry.conversationId) drRecentlyCompletedByCid.set(entry.conversationId, Date.now());
-        postChatgptDrEndedSignal(tabId, entry.conversationId).catch(() => {});
-        postChatgptDrCancel(tabId, entry.conversationId).catch(() => {});
-        return;
-      }
-      entry.researchEndedMs = Date.now();
-      drBackstopByTab.set(tabId, entry);
-      postChatgptDrEndedSignal(tabId, entry.conversationId).catch(() => {});
-    } else {
-      // Both buttons gone without a prior running phase: either the start→stop transition flash
-      // (research about to begin — keep the entry, the stop report follows) or an idle frame.
-      drFrameButtonVisibleByTab.set(tabId, false);
-    }
-    // COMPLETED marker (v0.5.19): the inner frame's body flipped to "Research completed …" — the
-    // report has fully landed. This is the fast done for a HIDDEN tab (no render burst, no DOM
-    // snapshot there; previously only the 240s backstop). Guarded three ways: the frame must have
-    // been observed RUNNING in this session (a finished research's page shows the marker from
-    // first paint — its frame never phase-activates, and even if it did, researchUiActive is
-    // false), a recent stop click wins (the cancel path above already retired the entry), and
-    // completeChatgptDrNow is idempotent with the burst/backstop paths.
-    if (msg.completed_visible && !msg.stop_visible) {
-      const doneEntry = drBackstopByTab.get(tabId);
-      if (doneEntry && doneEntry.armed && doneEntry.researchUiActive
-          && !(doneEntry.stopClickedMs && Date.now() - doneEntry.stopClickedMs < 30000)) {
-        completeChatgptDrNow(tabId, doneEntry).catch(() => {});
-      }
-    }
-  }
-}
-
-// User-canceled research (Stop click + ended edge): clear the watch as CANCELLED. The /cancel
-// endpoint also drops the server's deep-research in-flight hold.
-async function postChatgptDrCancel(tabId, conversationId) {
-  if (!conversationId) return;
-  const state = tabGenerationState.get(tabId);
-  if (state) { state.lastGenerating = false; tabGenerationState.set(tabId, state); }
-  await setGenInFlight(tabId, false);
-  syncKeepAlive().catch(() => {});
-  const creds = await loadCredentials();
-  if (!creds) return;
-  await postJson(creds.apiBase, '/api/browser-chats/cancel', { provider: 'chatgpt', conversation_id: conversationId }, creds.token);
-}
-
-// The frame is gone (port disconnect, or the relay's pagehide). Running → the ended edge;
-// pending-only → the countdown was dismissed before any research ran, disarm silently.
-function handleDrFrameGone(tabId) {
-  drFrameButtonVisibleByTab.set(tabId, false);
-  const entry = drBackstopByTab.get(tabId);
-  if (entry && entry.researchUiActive && !entry.researchEndedMs) {
-    // Teardown right after a stop CLICK is the cancel materializing (same rule as the ended edge).
-    if (entry.stopClickedMs && Date.now() - entry.stopClickedMs < 30000) {
-      drBackstopByTab.delete(tabId);
-      if (entry.conversationId) drRecentlyCompletedByCid.set(entry.conversationId, Date.now());
-      postChatgptDrEndedSignal(tabId, entry.conversationId).catch(() => {});
-      postChatgptDrCancel(tabId, entry.conversationId).catch(() => {});
-      return;
-    }
-    entry.researchEndedMs = Date.now(); // frame torn down = research UI gone
-    drBackstopByTab.set(tabId, entry);
-    postChatgptDrEndedSignal(tabId, entry.conversationId).catch(() => {});
-  } else if (entry && entry.researchPending && !entry.researchUiActive) {
-    // Countdown card torn down before the research ever started (user navigated away or
-    // dismissed it): nothing will run and nothing should complete — disarm silently so the
-    // backstop can't mark a never-run research as done.
-    drBackstopByTab.delete(tabId);
-  }
-}
-
-// The research-UI-ended edge (Stop-research button gone / frame torn down), as a server-visible
-// stream signal. NEUTRAL on the server (never arms or drops the in-flight hold — the report may
-// still be writing): it exists for observability and replay mining, and as direct live evidence
-// the in-frame observer works.
-async function postChatgptDrEndedSignal(tabId, conversationId) {
-  if (!conversationId) return;
-  const creds = await loadCredentials();
-  if (!creds) return;
-  await postJson(creds.apiBase, '/api/browser-chats/stream-signal', {
-    tab_id: tabId,
-    provider: 'chatgpt',
-    conversation_id: conversationId,
-    turn_id: '',
-    marker: 'task_status:ended',
-    endpoint: 'dr-frame/stop-button',
-    method: 'PORT',
-    t: Date.now(),
-  }, creds.token);
-}
-
-// Disarm the backstop when the watch already cleared (DOM path) or the tab closes, so it doesn't post
-// a redundant /complete later.
-function clearChatgptDrBackstop(tabId) {
-  if (tabId != null) drBackstopByTab.delete(tabId);
-}
-
-// ChatGPT standard-turn done: DOM completion snapshot for a VISIBLE tab. We deliberately do NOT
-// clear on the `/f/conversation` webRequest completion. Investigation (docs .../browser-chatgpt)
-// showed that edge is unreliable: ChatGPT's handoff-shaped turns end the request with an early
-// stream `[DONE]` ~1-2s into a reply that keeps streaming for ~30s on a channel webRequest can't
-// see, so clearing on it marks a long reply "done" ~28s early. The visible-tab DOM completion
-// snapshot lands on the real finish, so it is the standard-turn done.
-//
-// A fully BACKGROUNDED tab freezes the DOM — formerly a documented dead zone. Mitigated two ways
-// (findings §3.1): the stream-signal handler clears a HIDDEN tab on the sniffer's [DONE] when the
-// body streamed ≥5s (a full body's end IS the true finish; a short/handoff body is ambiguous and
-// never clears), and spoofer.js sniffs WebSocket/EventSource so a handoff turn's real stream is
-// observable at all. Handoff turns with no in-budget signal remain a (narrower) dead zone.
-//
-// (Deep-research still clears via the chatgptResearchFilter quiescence backstop above; cancel via the
-// stop_conversation filter below. Only the standard-turn network `complete` edge is removed.)
-
-// Explicit provider cancel endpoints. Use request start so the cancel clear wins the race against the
-// in-flight generation request error that would otherwise post /complete a few ms later.
-const chatgptCancelFilter = {
-  urls: [
-    "https://chatgpt.com/backend-api/stop_conversation*",
-    "https://chat.openai.com/backend-api/stop_conversation*"
-  ]
-};
-const claudeCancelFilter = {
-  urls: ["https://claude.ai/api/organizations/*/chat_conversations/*/stop_response*"]
-};
-const geminiCancelFilter = {
-  urls: ["https://gemini.google.com/_/BardChatUi/data/batchexecute*"]
-};
-
-chrome.webRequest.onBeforeRequest.addListener(
-  (details) => { postBrowserChatCancel('chatgpt', details).catch(() => {}); },
-  chatgptCancelFilter
-);
-chrome.webRequest.onBeforeRequest.addListener(
-  (details) => { postBrowserChatCancel('claude', details).catch(() => {}); },
-  claudeCancelFilter
-);
-chrome.webRequest.onBeforeRequest.addListener(
-  (details) => {
-    if (isGeminiCancelRequestUrl(details && details.url)) {
-      postBrowserChatCancel('gemini', details).catch(() => {});
-    }
-  },
-  geminiCancelFilter
-);
-
-// ── Probe Logging Helper Functions & Tab Caching ──
-
-const tabInfoCache = new Map();
-
-async function isDebugLoggingEnabled() {
-  const stored = await chrome.storage.local.get('taskAppChatWatchDebug');
-  return !!stored['taskAppChatWatchDebug'];
-}
-
-async function getTabInfo(tabId) {
-  if (tabInfoCache.has(tabId)) {
-    return tabInfoCache.get(tabId);
-  }
-  return new Promise((resolve) => {
-    chrome.tabs.get(tabId, (tab) => {
-      if (chrome.runtime.lastError || !tab) {
-        resolve({ title: '', url: '' });
-      } else {
-        const info = { title: tab.title || '', url: tab.url || '' };
-        tabInfoCache.set(tabId, info);
-        resolve(info);
-      }
-    });
-  });
-}
-
-// Track tab updates to keep tabInfoCache fresh
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (tab.url && (tab.url.includes('chatgpt.com') || tab.url.includes('chat.openai.com') || tab.url.includes('claude.ai') || tab.url.includes('gemini.google.com'))) {
-    const title = tab.title || '';
-    const url = changeInfo.url || tab.url || '';
-    tabInfoCache.set(tabId, { title, url });
-
-    if (changeInfo.url && (await isDebugLoggingEnabled())) {
-      const creds = await loadCredentials();
-      if (creds) {
-        await postJson(creds.apiBase, '/api/browser-chats/probe-log', {
-          type: 'navigation',
-          url: changeInfo.url,
-          tabId,
-          tabTitle: title,
-          tabUrl: changeInfo.url,
-          timestamp: new Date().toISOString()
-        }, creds.token);
-      }
-    }
-  }
-});
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabInfoCache.delete(tabId);
-});
-
-// Intercept web requests for probe logging
-const llmRequestFilter = {
-  urls: [
-    "https://chatgpt.com/*",
-    "https://chat.openai.com/*",
-    "https://claude.ai/*",
-    "https://gemini.google.com/*"
-  ]
-};
-
-chrome.webRequest.onBeforeRequest.addListener(
-  async (details) => {
-    if (details.type !== 'xmlhttprequest' && details.type !== 'other') return;
-    if (details.url.startsWith('http://127.0.0.1') || details.url.startsWith('http://localhost')) return;
-    if (!(await isDebugLoggingEnabled())) return;
-
-    const creds = await loadCredentials();
-    if (!creds) return;
-
-    const tabInfo = await getTabInfo(details.tabId);
-    await postJson(creds.apiBase, '/api/browser-chats/probe-log', {
-      type: 'web_request',
-      event: 'request_before',
-      method: details.method,
-      url: details.url,
-      requestId: details.requestId,
-      resourceType: details.type,
-      tabId: details.tabId,
-      tabTitle: tabInfo.title || '',
-      tabUrl: tabInfo.url || '',
-      timestamp: new Date().toISOString()
-    }, creds.token);
-  },
-  llmRequestFilter
-);
-
-chrome.webRequest.onCompleted.addListener(
-  async (details) => {
-    if (details.type !== 'xmlhttprequest' && details.type !== 'other') return;
-    if (details.url.startsWith('http://127.0.0.1') || details.url.startsWith('http://localhost')) return;
-    if (!(await isDebugLoggingEnabled())) return;
-
-    const creds = await loadCredentials();
-    if (!creds) return;
-
-    const tabInfo = await getTabInfo(details.tabId);
-    await postJson(creds.apiBase, '/api/browser-chats/probe-log', {
-      type: 'web_request',
-      event: 'request_response',
-      method: details.method,
-      url: details.url,
-      requestId: details.requestId,
-      resourceType: details.type,
-      statusCode: details.statusCode,
-      tabId: details.tabId,
-      tabTitle: tabInfo.title || '',
-      tabUrl: tabInfo.url || '',
-      timestamp: new Date().toISOString()
-    }, creds.token);
-  },
-  llmRequestFilter
-);
-
-chrome.webRequest.onErrorOccurred.addListener(
-  async (details) => {
-    if (details.type !== 'xmlhttprequest' && details.type !== 'other') return;
-    if (details.url.startsWith('http://127.0.0.1') || details.url.startsWith('http://localhost')) return;
-    if (!(await isDebugLoggingEnabled())) return;
-
-    const creds = await loadCredentials();
-    if (!creds) return;
-
-    const tabInfo = await getTabInfo(details.tabId);
-    await postJson(creds.apiBase, '/api/browser-chats/probe-log', {
-      type: 'web_request',
-      event: 'request_error',
-      method: details.method,
-      url: details.url,
-      requestId: details.requestId,
-      resourceType: details.type,
-      error: details.error,
-      tabId: details.tabId,
-      tabTitle: tabInfo.title || '',
-      tabUrl: tabInfo.url || '',
-      timestamp: new Date().toISOString()
-    }, creds.token);
-  },
-  llmRequestFilter
-);
-
-// === stream-signal: attribution + extra_signals (v3-browser-signals) ===
-//
-// The MAIN-world spoofer (extensions/chat-watch/spoofer.js) tees streamed response BODIES — which
-// chrome.webRequest cannot read — and emits structural-only `chat-watch-stream-signal` events that
-// the content script forwards here as `STREAM_SIGNAL`. Two jobs, both append-only (a second message
-// listener so the existing CHAT_UPDATE/PAGE_CONSOLE_LOG handler is untouched):
-//
-//   (a) Attribution upgrade (the findings/10 §4 fix): when a stream signal carries a real
-//       conversation_id (S1 ChatGPT stream_handoff frames, S5 Gemini c_<id>), record it as the
-//       tab's AUTHORITATIVE conversation id — replacing the fragile tab-URL + lastConversationId
-//       guess for ChatGPT/Gemini. Claude already carries its id in the request URL, so it doesn't
-//       need this. We only sharpen attribution; the generating→done clock is unchanged.
-//   (b) Recorder forward: POST the structural signal to /api/browser-chats/stream-signal so the
-//       recorder can capture every observed stream signal into extra_signals (capture-everything).
-//
-// PRIVACY: the spoofer only reads bodies when the user opts in (taskAppChatWatchStreamSignals), and
-// the payload here is structural ONLY (provider, conversation_id, turn_id, marker, endpoint family,
-// method, t) — never message content.
-
-
-
-/** @type {Map<number, string>} tabId -> authoritative conversation id from the stream body. */
-const tabStreamConversationId = new Map();
-
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabStreamConversationId.delete(tabId);
-});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || message.type !== 'STREAM_SIGNAL') return false;
-  const tabId = sender.tab && sender.tab.id;
-  if (!tabId) {
-    sendResponse({ ok: false, error: 'no tab' });
-    return false;
-  }
-
+  if (!message || message.type !== 'COWORK_EVENTS') return false;
   const p = message.payload || {};
-  const provider = p.provider;
-  if (provider !== 'chatgpt' && provider !== 'claude' && provider !== 'gemini') {
-    sendResponse({ ok: false, error: 'unknown provider' });
+  const tabId = sender.tab && sender.tab.id;
+  let senderOrigin = '';
+  try { senderOrigin = new URL(sender.url || (sender.tab && sender.tab.url) || '').origin; } catch (_) {}
+  const sessionId = coworkSignals && coworkSignals.pageSessionId(p.url);
+  // The tab's current URL is authoritative, exactly as on the Code route: after an in-app
+  // (pushState) move — /new -> /cowork/local_… -> /cowork/cse_… on a fresh send, or a sidebar
+  // click into a session — the sender's frame URL can still name the page the content script was
+  // injected on. Foreign drift is refused: the batch must name the exact session the tab now shows.
+  const senderPageUrl = (sender.tab && sender.tab.url) || sender.url || '';
+  if (!Number.isInteger(tabId) || senderOrigin !== 'https://claude.ai'
+    || p.provider !== 'claude' || !sessionId || sessionId !== p.session_id
+    || coworkSignals.pageSessionId(senderPageUrl) !== sessionId
+    || !Array.isArray(p.events) || p.events.length > coworkSignals.MAX_EVENTS) {
+    sendResponse({ ok: false, error: 'invalid Cowork source' });
     return false;
   }
-  const conversation_id =
-    typeof p.conversation_id === 'string' ? p.conversation_id.trim().toLowerCase() : '';
-
-  // (a) Promote the stream conversation_id to the tab's authoritative id for ChatGPT/Gemini.
-  if (conversation_id && (provider === 'chatgpt' || provider === 'gemini')) {
-    tabStreamConversationId.set(tabId, conversation_id);
-    const state = tabGenerationState.get(tabId);
-    if (state) {
-      state.lastConversationId = conversation_id;
-      tabGenerationState.set(tabId, state);
-    }
-  }
-
-  // (b) Forward the structural signal to the recorder endpoint.
-  (async () => {
-    const creds = await loadCredentials();
-    if (!creds) {
-      sendResponse({ ok: false, error: 'Orchestra not reachable' });
-      return;
-    }
-    await postJson(
-      creds.apiBase,
-      '/api/browser-chats/stream-signal',
-      {
-        tab_id: tabId,
-        provider,
-        conversation_id,
-        turn_id: typeof p.turn_id === 'string' ? p.turn_id : '',
-        marker: typeof p.marker === 'string' ? p.marker : '',
-        endpoint: typeof p.endpoint === 'string' ? p.endpoint : '',
-        method: typeof p.method === 'string' ? p.method : '',
-        t: typeof p.t === 'number' ? p.t : Date.now(),
-        handoff: p.handoff === true,
-        body_ms: typeof p.body_ms === 'number' && p.body_ms >= 0 ? p.body_ms : 0,
-      },
-      creds.token
-    );
-
-    // (c) Claude deep-research completion edge. DR has no streamed /completion request (so the
-    // webRequest-based handleClaudeStreamComplete never fires); done lives in the task-status poll
-    // BODY, surfaced as the `task_completed` marker. Treat it exactly like the chat completion edge:
-    // POST /complete so the watched task clears. The conversation id comes from the status-poll URL.
-    if (provider === 'claude' && p.marker === 'task_completed' && conversation_id) {
-      claudeDeepResearchFlaggedTabs.delete(tabId); // re-arm DR detection for the tab's next turn
-      const state = tabGenerationState.get(tabId);
-      if (state) { state.lastGenerating = false; tabGenerationState.set(tabId, state); }
-      await postJson(
-        creds.apiBase,
-        '/api/browser-chats/complete',
-        { provider: 'claude', conversation_id },
-        creds.token
-      );
-    }
-
-    // (d) ChatGPT HIDDEN-TAB standard-turn done (findings §3.1). Production's only standard-turn
-    // done is the DOM completion snapshot, which a hidden tab never produces (frozen DOM) — the
-    // documented dead zone. The sniffer's stream-body [DONE] still fires on a hidden tab and, for
-    // a FULL stream body, lands at the turn's true finish (observed: body end 43.1s vs GT 43.2s).
-    // Clear on it ONLY when ALL hold:
-    //   - body_ms >= 5s: a handoff-shaped body ends with an early [DONE] ~1-2s in while the reply
-    //     keeps streaming on an invisible channel — its [DONE] must NOT clear. (The handoff flag
-    //     alone can't discriminate: full 40s+ bodies also carry stream_handoff frames.) Very short
-    //     real replies are missed — conservative: never a wrong clear, at worst the dead zone.
-    //   - a generation was actually observed in flight on that tab (no stray [DONE] can clear);
-    //   - no DR backstop armed (deep research has its own done path);
-    //   - the tab is NOT active — a visible tab keeps the more accurate DOM done.
-    if (provider === 'chatgpt' && p.marker === '[DONE]' && conversation_id) {
-      const CHATGPT_HIDDEN_CLEAN_DONE_MIN_BODY_MS = 5000;
-      const bodyMs = typeof p.body_ms === 'number' ? p.body_ms : 0;
-      const drEntry = drBackstopByTab.get(tabId);
-      const state = tabGenerationState.get(tabId);
-      const generating = !!(state && state.lastGenerating);
-      if (bodyMs >= CHATGPT_HIDDEN_CLEAN_DONE_MIN_BODY_MS && generating && !(drEntry && drEntry.armed)) {
-        const tab = await new Promise((resolve) => {
-          chrome.tabs.get(tabId, (t) => { try { void chrome.runtime.lastError; } catch (_) {} resolve(t || null); });
-        });
-        const hidden = !tab || tab.active === false;
-        if (hidden) {
-          state.lastGenerating = false;
-          tabGenerationState.set(tabId, state);
-          await setGenInFlight(tabId, false);
-          await postJson(
-            creds.apiBase,
-            '/api/browser-chats/complete',
-            { provider: 'chatgpt', conversation_id },
-            creds.token
-          );
+  // Admission, rather than receipt of this message, decides which row owns the tab.
+  const title = typeof p.title === 'string' ? p.title.slice(0, 500) : '';
+  const body = {
+    tab_id: tabId, provider: 'claude', body_consent: p.body_consent, body_source_epoch: p.body_source_epoch, session_id: sessionId, url: claudePageAddress(p.url), title: '',
+    history: p.history === true, events: coworkSignals.projectEvents(p.events, { browserRoute: true, coworkNotificationReport: true }),
+    ...coworkSignals.packetMetadata(p),
+    extension_version: extensionVersion(),
+  };
+  // Chrome messages can enter this handler while an earlier request is still waiting on the
+  // server. Keep each tab/session's batches in arrival order, including its one retry; other
+  // sessions proceed independently. Native sequence numbers still reconcile delayed history.
+  const key = `${tabId}:${sessionId}`;
+  const permissionReceivedAt=Date.now();
+  const previous = coworkPostQueues.get(key) || Promise.resolve();
+  const pending = previous.catch(() => {}).then(async () => {
+    // The tab lane orders the old chat POST, its clear, and this native replacement. It also
+    // prevents a late failed older batch from clearing a newer admitted owner.
+    return queueChatGptTabPost(tabId, async () => {
+      if (closedTabs.has(tabId)) return { ok: false };
+      const liveUrl = await currentTabUrl(tabId);
+      if (liveUrl && coworkSignals.pageSessionId(liveUrl) !== sessionId) return { ok: false };
+      if (liveUrl) await clearChatRowIfLeft(tabId, liveUrl, true);
+      if (closedTabs.has(tabId)) return { ok: false };
+      const currentUrl = await currentTabUrl(tabId);
+      if (currentUrl && coworkSignals.pageSessionId(currentUrl) !== sessionId) return { ok: false };
+      // The page title is page text: it is sent only while the live reply streaming opt-in is on.
+      const bodyOn = await streamBodyOptedIn();
+      const titled = { ...body, stream_optin: bodyOn && p.stream_optin === true, ...(bodyOn && p.stream_optin === true && p.content ? { content: p.content } : {}), ...(bodyOn && title ? { title } : {}) };
+      delete titled.native_child_permission_metadata;
+      delete titled.native_child_permission_body;
+      delete titled.native_query_limit_metadata;
+      if(p.native_child_permission_metadata&&Date.now()-permissionReceivedAt<=15000){const permission={...p.native_child_permission_metadata,tab_id:tabId};await deliver('/api/browser-chats/cowork-child-permissions',permission,{timeoutMs:CLAUDE_WEB_TIMEOUT_MS,coworkMetadataConsentEpoch:designMetadataConsentEpoch});}
+      if(sender.frameId===0&&p.native_query_limit_metadata&&Date.now()-permissionReceivedAt<=15000){const quota={...p.native_query_limit_metadata,tab_id:tabId};await deliver('/api/browser-chats/cowork-query-limits',quota,{timeoutMs:CLAUDE_WEB_TIMEOUT_MS,coworkMetadataConsentEpoch:designMetadataConsentEpoch});}
+      const outboundUrl = await currentTabUrl(tabId);
+      if (closedTabs.has(tabId) || (outboundUrl && coworkSignals.pageSessionId(outboundUrl) !== sessionId)) {
+        return { ok: false };
+      }
+      const delivery = await deliver('/api/browser-chats/cowork-events', titled, { timeoutMs: CLAUDE_WEB_TIMEOUT_MS });
+      if (delivery.ok) {
+        if(sender.frameId===0&&bodyOn&&p.native_child_permission_body&&Date.now()-permissionReceivedAt<=15000){
+          const rich=globalThis.__orchestraCoworkPermissionBodySignals?.normalizeBodyPacket(p.native_child_permission_body,{tabId});
+          if(rich)await deliver('/api/browser-chats/cowork-child-permission-body',rich,{timeoutMs:CLAUDE_WEB_TIMEOUT_MS,coworkMetadataConsentEpoch:designMetadataConsentEpoch,coworkBodyConsentEpoch:designBodyConsentEpoch});
+        }
+        await rememberCowork(tabId, sessionId);
+        const afterPostUrl = await currentTabUrl(tabId);
+        if (afterPostUrl && coworkSignals.pageSessionId(afterPostUrl) !== sessionId) {
+          await clearChatRowIfLeft(tabId, afterPostUrl, true);
         }
       }
-    }
-    sendResponse({ ok: true });
-  })();
-  return true; // async response
+      recordClaudeWebDelivery(delivery);
+      return { ok: delivery.ok };
+    });
+  });
+  coworkPostQueues.set(key, pending);
+  const respond = (value) => { try { sendResponse(value); } catch (_) { /* the originating tab may have closed */ } };
+  pending.then(respond, () => respond({ ok: false, error: 'Cowork event post failed' }))
+    .finally(() => { if (coworkPostQueues.get(key) === pending) coworkPostQueues.delete(key); });
+  return true;
 });
-// === end stream-signal fence (v3-browser-signals) ===
 
-// === assistant-text streaming (FollowUps §3.3 — explicit privacy opt-in) ===
-// Unlike STREAM_SIGNAL (structural markers only), STREAM_BODY carries the model's MESSAGE TEXT. It
-// is only ever dispatched by the content/spoofer scripts when the user has turned on the
-// body-streaming opt-in (default OFF). We forward it to the dedicated content endpoint; the server
-// keeps ONE current message per conversation and the live-feed adapter renders it as one evolving
-// note + a final stop. Display-only: never feeds completion/attribution.
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || message.type !== 'STREAM_BODY') return false;
-  const tabId = sender.tab && sender.tab.id;
-  if (!tabId) {
-    sendResponse({ ok: false, error: 'no tab' });
-    return false;
-  }
-  const p = message.payload || {};
-  const provider = p.provider;
-  if (provider !== 'chatgpt' && provider !== 'claude' && provider !== 'gemini') {
-    sendResponse({ ok: false, error: 'unknown provider' });
-    return false;
-  }
-  const conversation_id =
-    (typeof p.conversation_id === 'string' && p.conversation_id.trim()
-      ? p.conversation_id.trim().toLowerCase()
-      : tabStreamConversationId.get(tabId)) || '';
-  const text = typeof p.text === 'string' ? p.text : '';
-  // An empty non-final snapshot carries nothing to show; drop it (a final empty is still meaningful —
-  // it lets the server close the turn even if no text was captured).
-  if (!text && p.final !== true) {
-    sendResponse({ ok: false, error: 'empty' });
-    return false;
-  }
-  (async () => {
-    const creds = await loadCredentials();
-    if (!creds) {
-      sendResponse({ ok: false, error: 'Orchestra not reachable' });
-      return;
-    }
-    await postJson(
-      creds.apiBase,
-      '/api/browser-chats/stream-body',
-      {
-        tab_id: tabId,
-        provider,
-        conversation_id,
-        turn_id: typeof p.turn_id === 'string' ? p.turn_id : '',
-        text,
-        final: p.final === true,
-        source: p.source === 'stream' || p.source === 'dom' ? p.source : 'stream',
-        t: typeof p.t === 'number' ? p.t : Date.now(),
-      },
-      creds.token
-    );
-    sendResponse({ ok: true });
-  })();
-  return true; // async response
+initializeRuntime().catch(() => {});
+
+chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
+  if(message?.type!=='GEMINI_NATIVE_HISTORY')return false;
+  const tabId=sender.tab?.id,capturedEpoch=designBodyConsentEpoch,p=geminiHistorySignals?.normalizePacket({...message.payload,tab_id:tabId},{requireTab:true});
+  if(sender.frameId!==0 || !p || geminiHistorySignals.pageId(sender.tab?.url||sender.url)!==p.conversation_id){sendResponse({ok:false,error:'Exact Gemini history source required'});return false;}
+  rememberGeminiHistoryWithdrawal(p);if(!geminiHistoryPacketCurrent(p)){sendResponse({ok:false,error:'Retired Gemini history request'});return false;}
+  orderedP29Post(p29ToolQueues,tabId,async()=>{if(closedTabs.has(tabId)||!geminiHistoryPacketCurrent(p))return{ok:false};const result=await deliver('/api/browser-chats/gemini-history',p,{geminiBodyConsentEpoch:capturedEpoch});const ok=result.ok===true&&result.forwarded===true;return{ok,gemini_history_forwarded:ok};})
+    .then(sendResponse,()=>{try{sendResponse({ok:false});}catch(_){}});return true;
 });
-// === end assistant-text streaming fence (§3.3) ===
+
+chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
+  if(message?.type!=='CHATGPT_NATIVE_HISTORY')return false;
+  const tabId=sender.tab?.id,capturedBody=designBodyConsentEpoch,capturedMetadata=designMetadataConsentEpoch,p=chatgptHistorySignals?.normalizePacket({...message.payload,tab_id:tabId},{requireTab:true});
+  if(sender.frameId!==0||!p||chatgptHistorySignals.page(sender.tab?.url||sender.url)?.cid!==p.conversation_id){sendResponse({ok:false,error:'Exact ChatGPT history source required'});return false;}
+  rememberChatGptHistoryWithdrawal(p);if(!chatgptHistoryPacketCurrent(p)){sendResponse({ok:false,error:'Retired ChatGPT history request'});return false;}
+  orderedP29Post(p29ToolQueues,tabId,async()=>{if(closedTabs.has(tabId)||!chatgptHistoryPacketCurrent(p))return{ok:false};const result=await deliver('/api/browser-chats/chatgpt-history',p,{chatgptBodyConsentEpoch:capturedBody,chatgptMetadataConsentEpoch:capturedMetadata});return{ok:result.ok};})
+    .then(sendResponse,()=>{try{sendResponse({ok:false});}catch(_){}});return true;
+});
