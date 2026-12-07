@@ -5069,8 +5069,9 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
   function renderAutoContextHookNotice(hooks) {
     if (els.settingAutoContextHooks) {
       const labels = { claude: 'Claude Code', codex: 'Codex', gemini: 'Antigravity' };
+      // Only an outdated hook script lets summary runs into the picker; approval lines for another board do not.
       const outdated = Object.entries(hooks || {})
-        .filter(([, info]) => info.needs_reinstall).map(([key]) => labels[key] || key);
+        .filter(([, info]) => info.needs_reinstall && info.summarizer_guard !== true).map(([key]) => labels[key] || key);
       const notices = outdated.length
         ? [`Update the local hooks for ${outdated.join(', ')} using the install buttons below. This keeps summary runs out of the session picker.`] : [];
       els.settingAutoContextHooks.hidden = notices.length === 0;
@@ -7061,7 +7062,8 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       const q = project?.id ? `?project_id=${encodeURIComponent(project.id)}` : '';
       const st = await api('GET', `/api/claude-hooks/status${q}`);
       hooks.claude = st.local;
-      const local = st.local?.needs_reinstall ? 'local: update needed'
+      const reason = st.local?.reinstall_reason ? ` (${st.local.reinstall_reason})` : '';
+      const local = st.local?.needs_reinstall ? `local: update needed${reason}`
         : st.local?.installed ? 'local: installed' : 'local: missing';
       els.claudeHookStatusText.textContent = local;
     } catch {

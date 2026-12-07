@@ -1,11 +1,12 @@
 'use strict';
 
 // Megalist O45. When the backend this app started stops being able to read and save files, it saves the
-// board, records what happened and ends itself: by the signal FILE_ACCESS_STOPPED_SIGNAL, or the exit code
-// FILE_ACCESS_STOPPED_EXIT_CODE when the signal could not end it (lib/file_access_watchdog.js). The app
-// then starts a fresh backend, at most once a minute and three times in ten minutes; when the third fresh
-// one loses access too, it stops and says so. Any other exit, and every exit while the app is quitting, is
-// left alone as before.
+// board, records what happened, keeps evidence of the stop (lib/file_access_evidence.js: 5 s at most, and
+// a backstop ends the backend 3 s after that should the capture hang) and ends itself: by the signal
+// FILE_ACCESS_STOPPED_SIGNAL, or the exit code FILE_ACCESS_STOPPED_EXIT_CODE when the signal could not end
+// it (lib/file_access_watchdog.js). The app then starts a fresh backend, at most once a minute and three
+// times in ten minutes; when the third fresh one loses access too, it stops and says so. Any other exit, and
+// every exit while the app is quitting, is left alone as before.
 
 const path = require('path');
 const { FILE_ACCESS_STOPPED_SIGNAL, FILE_ACCESS_STOPPED_EXIT_CODE } = require(path.join(__dirname, '..', 'lib', 'file_access_watchdog.js'));

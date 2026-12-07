@@ -21,10 +21,9 @@ can send selected data to provider services.
   CLI billing period and credit use (Grok CLI can sign in with a Cursor account;
   a second box lets Orchestra use that sign-in for this read); and the
   Antigravity CLI quota and AI-credit balance. Claude Desktop Cowork background
-  reads have a box too, but they need a part of the Chrome extension that this
-  release does not include yet, so with the public extension that box does
-  nothing. These are reads; the app never runs a paid model turn to refresh
-  sign-in.
+  reads have a box too: while it is ticked, the Chrome extension reads the
+  Cowork tasks Orchestra names from claude.ai with Chrome's claude.ai sign-in.
+  These are reads; the app never runs a paid model turn to refresh sign-in.
 - **It reads the window of a terminal process you watch.** When you link a task
   to a terminal process, Orchestra reads the text of the Terminal or iTerm2 tab
   the process runs in (through AppleScript, about once a second while the

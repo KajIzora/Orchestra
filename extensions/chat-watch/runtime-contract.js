@@ -1,7 +1,7 @@
 'use strict';
 
 (function initializeOrchestraChatWatchRuntime(root) {
-  const RUNTIME_REVISION = 'public-runtime-7';
+  const RUNTIME_REVISION = 'public-runtime-8';
   const STREAM_BODY_KEY = 'taskAppChatWatchStreamBody';
   const SEND_METADATA_KEY = 'taskAppChatWatchSendMetadata';
   const CHAT_STATES = Object.freeze({
@@ -323,6 +323,12 @@
       conversation_id: normalizeConversationId(value.conversation_id),
       ...(provider==='chatgpt' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.chatgpt_current_message_id||'') && ['native-thread-search-selection-ids','native-message-role-ids-completed-actions'].includes(value.chatgpt_message_pair_source) ? {chatgpt_current_message_id:value.chatgpt_current_message_id.toLowerCase(),chatgpt_message_pair_source:value.chatgpt_message_pair_source}:{}),
       ...(provider==='chatgpt' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.user_message_id||'') ? {user_message_id:value.user_message_id.toLowerCase()}:{}),
+      // The conversation's origin label as its own record states it (chatgpt-origin-main.js): 'tpp' a conversation started from
+      // ChatGPT's Work tab, '' a Chat-tab one. A label of the conversation, not its content, so it needs neither switch.
+      ...(provider==='chatgpt' && normalizeConversationId(value.conversation_id) && typeof value.chatgpt_conversation_origin==='string'
+        && /^[a-z_]{0,32}$/.test(value.chatgpt_conversation_origin) ? {chatgpt_conversation_origin:value.chatgpt_conversation_origin}:{}),
+      // Gemini's conversation title (the tab's own title) is page text: only under Live reply streaming.
+      ...(provider==='gemini' && bodyConsentFields(value).body_consent===true && cleanString(value.title, 500) ? {title:cleanString(value.title, 500)}:{}),
       ...(provider==='gemini' && /^r_[0-9a-f]{16}$/.test(value.gemini_response_id||'') ? {gemini_response_id:value.gemini_response_id} : {}),
       ...(provider==='gemini' && value.gemini_completion_query_id===value.gemini_response_id && /^rc_[0-9a-f]{16}$/.test(value.gemini_completion_response_id||'')
         ? {gemini_completion_query_id:value.gemini_completion_query_id,gemini_completion_response_id:value.gemini_completion_response_id}:{}),
@@ -462,6 +468,33 @@
     return payload;
   }
 
+  // Cowork in the Claude desktop app (desktop-cowork-background.js, read by the background worker for a task Orchestra lists).
+  // Its observation's text (`content`, `native_title`) goes only while Live reply streaming is on, beside the task's own
+  // Share step in Orchestra (the server's stream_optin). Its model, effort, token and cost statements go only while the
+  // metadata switch is on: the events' own (metadataPayloadWhenEnabled), the worker session's level (`native_worker_level`),
+  // and each content record's finished sub-agent result (`desktop_agent_result`, which names the model it ran on) and list
+  // cost (`desktop_result_cost`). A record left with nothing is dropped. Copies; never mutates.
+  function desktopCoworkPayloadWhenEnabled(stored, input) {
+    if (!isRecord(input)) return input;
+    let payload = input;
+    if (!isStreamingEnabled(stored)) {
+      const { content, native_title, ...structural } = payload;
+      payload = Object.prototype.hasOwnProperty.call(payload, 'stream_optin') ? { ...structural, stream_optin: false } : structural;
+    }
+    if (!isMetadataEnabled(stored)) {
+      const { native_worker_level, ...rest } = metadataPayloadWhenEnabled(stored, payload);
+      payload = rest;
+      if (isRecord(payload.content)) {
+        payload.content = Object.fromEntries(Object.entries(payload.content).flatMap(([key, record]) => {
+          if (!isRecord(record)) return [[key, record]];
+          const { desktop_agent_result, desktop_result_cost, ...kept } = record;
+          return Object.keys(kept).length ? [[key, kept]] : [];
+        }));
+      }
+    }
+    return payload;
+  }
+
   function sanitizeAssistantPayload(input) {
     const value = input && typeof input === 'object' ? input : {};
     if (!PROVIDER_IDS.has(value.provider)) return null;
@@ -524,6 +557,7 @@
     isStreamingEnabled,
     isMetadataEnabled,
     metadataPayloadWhenEnabled,
+    desktopCoworkPayloadWhenEnabled,
     sanitizeAssistantPayload,
     assistantPayloadWhenEnabled,
   });

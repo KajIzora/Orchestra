@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Orchestra Chat Watch",
-  "version": "0.2.2",
+  "version": "0.6.0",
   "description": "Sends supported browser chat and Claude web task state to local Orchestra with optional live reply streaming.",
   "permissions": [
     "scripting",
     "storage",
-    "tabs"
+    "tabs",
+    "alarms"
   ],
   "host_permissions": [
     "https://chatgpt.com/*",
@@ -61,7 +62,9 @@
         "code-watch-signals.js",
         "cowork-watch-main.js",
         "claude-browser-tool-signals.js",
-        "claude-browser-tool-main.js"
+        "claude-browser-tool-main.js",
+        "claude-chat-tree-signals.js",
+        "cowork-chat-main.js"
       ],
       "run_at": "document_start",
       "world": "MAIN"
@@ -99,7 +102,8 @@
       ],
       "js": [
         "chatgpt-history-signals.js",
-        "chatgpt-history-main.js"
+        "chatgpt-history-main.js",
+        "chatgpt-origin-main.js"
       ],
       "run_at": "document_start",
       "world": "MAIN"

@@ -8,7 +8,8 @@ importScripts(
   'cowork-watch-signals.js', 'cowork-permission-body-signals.js',
   'code-watch-signals.js',
   'claude-browser-tool-signals.js',
-  'claude-body-association.js'
+  'claude-body-association.js',
+  'desktop-cowork-background.js'
 );
 
 const runtime = globalThis.OrchestraChatWatchRuntime;
@@ -53,11 +54,17 @@ const CLAUDE_WEB_TIMEOUT_MS = 10000;
 // The claude.ai page scripts, in manifest order. They run in the page itself (the MAIN world).
 const CLAUDE_WEB_PAGE_FILES = Object.freeze([
   'cowork-watch-signals.js',
+  'cowork-permission-body-signals.js',
   'code-watch-signals.js',
   'cowork-watch-main.js',
   'claude-browser-tool-signals.js',
   'claude-browser-tool-main.js',
+  'claude-chat-tree-signals.js',
+  'cowork-chat-main.js',
 ]);
+// The bound-chat Cowork observer and its signal module, added in 0.6.0: a tab whose page still runs
+// the older page scripts (opened before the extension updated) gets these two alone.
+const CLAUDE_CHAT_PAGE_FILES = Object.freeze(['claude-chat-tree-signals.js', 'cowork-chat-main.js']);
 // The claude.ai relay and the signal modules it checks observations with (isolated world).
 const CLAUDE_WEB_RELAY_FILES = Object.freeze([
   'runtime-contract.js',
@@ -127,14 +134,21 @@ async function admittedCowork(tabId) {
   try { return (await chrome.storage.session.get(coworkAdmittedKey(tabId)))[coworkAdmittedKey(tabId)]; }
   catch (_) { return null; }
 }
-async function rememberCowork(tabId, sessionId) {
-  const owner = { sessionId };
+// `chatId`: the claude.ai/chat page the admitted packet's binding named (a chat claude.ai turned into that Cowork session).
+async function rememberCowork(tabId, sessionId, chatId = '') {
+  const owner = { sessionId, ...(chatId ? { chatId } : {}) };
   coworkReports.set(tabId, owner);
   try { await chrome.storage.session.set({ [coworkAdmittedKey(tabId)]: owner }); } catch (_) {}
 }
 async function forgetCowork(tabId) {
   coworkReports.delete(tabId);
   try { await chrome.storage.session.remove(coworkAdmittedKey(tabId)); } catch (_) {}
+}
+// The Cowork session an admitted owner's page `url` shows: its own /cowork page, or the bound chat its binding named; else ''.
+function coworkOwnerSession(owner, url) {
+  if (!owner?.sessionId || !url || !coworkSignals) return '';
+  if (coworkSignals.pageSessionId(url) === owner.sessionId) return owner.sessionId;
+  return owner.chatId && coworkSignals.pageChatId(url) === owner.chatId ? owner.sessionId : '';
 }
 // The existing saved address is the selected instance, even while its token is stale or absent.
 // Keep it through outages and worker restarts; only an explicit storage edit resets selection.
@@ -525,6 +539,8 @@ async function requestOnce(credentials, path, body, options) {
       const stored = consent.resolve(pendingConsent);
       if(path==='/api/browser-chats/claude-limits'&&(!runtime.isMetadataEnabled(stored)||options.designMetadataConsentEpoch!==designMetadataConsentEpoch))body={...body,metadata_consent:false,source_available:false,event_kind:'source_loss',limits:[]};
       if (metadataRoute) body = runtime.metadataPayloadWhenEnabled(path === '/api/browser-chats/design-usage' && options.designMetadataConsentEpoch !== designMetadataConsentEpoch ? {} : stored, body);
+      // A bound page's stated metadata consent is stated off once the switch is off (its cost statements are gone above).
+      if (path === '/api/browser-chats/cowork-events' && !runtime.isMetadataEnabled(stored) && Object.hasOwn(body, 'metadata_consent')) body = { ...body, metadata_consent: false };
       if (path === '/api/browser-chats/snapshot') body = snapshotMetadataAtBoundary(body, stored, options, pageUrl);
       if (!runtime.isStreamingEnabled(stored) || path === '/api/browser-chats/claude-tools'
         && (options.toolBodyConsentEpoch !== designBodyConsentEpoch || body.source_available !== true) || path === '/api/browser-chats/design-observations'
@@ -604,7 +620,10 @@ async function requestOnce(credentials, path, body, options) {
       // A Cowork history's model, effort and token-count fields: the switch can turn off while this attempt awaits the
       // page's body source (currentBodyAuthority above), after the boundary read it on.
       if (path === '/api/browser-chats/cowork-events'
-        && consentObservations.get(runtime.SEND_METADATA_KEY)?.value !== true) body = runtime.metadataPayloadWhenEnabled({}, body);
+        && consentObservations.get(runtime.SEND_METADATA_KEY)?.value !== true) {
+        body = runtime.metadataPayloadWhenEnabled({}, body);
+        if (Object.hasOwn(body, 'metadata_consent')) body = { ...body, metadata_consent: false };
+      }
       if((path==='/api/browser-chats/gemini-history'||path==='/api/browser-chats/chatgpt-history') && ((path.endsWith('/chatgpt-history')?options.chatgptBodyConsentEpoch:options.geminiBodyConsentEpoch)!==designBodyConsentEpoch || closedTabs.has(body.tab_id) || consentObservations.get(runtime.STREAM_BODY_KEY)?.value!==true))return{superseded:true};
       if(path==='/api/browser-chats/design-child-request'){
         if(closedTabs.has(body.tab_id))return{superseded:true};
@@ -695,15 +714,20 @@ async function requestOnce(credentials, path, body, options) {
     }
     // The Cowork route promises admission in its JSON body. A successful HTTP transport alone
     // must not claim that a native row replaced the previous chat row.
-    let admitted = response.ok;
+    let admitted = response.ok, coworkReply = null;
     if (admitted && ['/api/browser-chats/cowork-events','/api/browser-chats/cowork-child-permission-body'].includes(path)) {
       try {
         const reply = await response.json();
         admitted = reply?.ok === true && !reply.ignored;
+        if (path === '/api/browser-chats/cowork-events') coworkReply = reply;
       } catch (_) { admitted = false; }
     }
     return {
       ok: admitted,
+      // A bound page's history post that Orchestra found unjoined, and whether the session's row still holds outstanding work
+      // (server.js): the Cowork handler hands both to the page (claude-web-relay.js, cowork-chat-main.js).
+      ...(admitted && coworkReply?.history_reset === true ? { history_reset: true } : {}),
+      ...(admitted && typeof coworkReply?.observation_hold === 'boolean' ? { observation_hold: coworkReply.observation_hold } : {}),
       ...(options.grokReceiptRequired?{grok_snapshot_receipt_forwarded:!!body.grok_history_document_epoch}:{}),
       ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: admitted && (await response.json())?.gemini_history_snapshot_accepted === true } : {}),
       unauthorized: response.status === 401,
@@ -718,6 +742,12 @@ function signalAborted(signal) {
   return Boolean(signal && signal.aborted);
 }
 
+// The Cowork route's words in an accepted answer (requestOnce), passed on to the Cowork handler.
+function coworkAnswer(result) {
+  return { ...(result.history_reset === true ? { history_reset: true } : {}),
+    ...(typeof result.observation_hold === 'boolean' ? { observation_hold: result.observation_hold } : {}) };
+}
+
 // Send one request to the selected Orchestra. A failed request refreshes credentials at that
 // same address and retries once; a request Orchestra itself refused (400: a stale or invalid
 // observation) or one its owner abandoned is not retried.
@@ -727,7 +757,7 @@ async function deliver(path, body, options = {}) {
 
   let result = await requestOnce(credentials, path, body, options);
   if (result.ok) return { ok: true, connected: true, forwarded: result.forwarded !== false, ...(options.grokReceiptRequired?{grok_snapshot_receipt_forwarded:result.grok_snapshot_receipt_forwarded}: {}),
-    ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: result.gemini_history_snapshot_accepted === true } : {}) };
+    ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: result.gemini_history_snapshot_accepted === true } : {}), ...coworkAnswer(result) };
   if (result.superseded) return { ok: false, superseded: true };
   if (result.refused || signalAborted(options.signal)) return { ok: false, connected: true };
 
@@ -736,7 +766,7 @@ async function deliver(path, body, options = {}) {
   if (signalAborted(options.signal)) return { ok: false, connected: true };
   result = await requestOnce(credentials, path, body, options);
   if (result.ok) return { ok: true, connected: true, forwarded: result.forwarded !== false, ...(options.grokReceiptRequired?{grok_snapshot_receipt_forwarded:result.grok_snapshot_receipt_forwarded}: {}),
-    ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: result.gemini_history_snapshot_accepted === true } : {}) };
+    ...(options.geminiReceiptRequired ? { gemini_history_snapshot_accepted: result.gemini_history_snapshot_accepted === true } : {}), ...coworkAnswer(result) };
   if (result.superseded) return { ok: false, superseded: true };
   if (result.unauthorized && cachedCredentials === credentials) cachedCredentials = null;
   return { ok: false, connected: true };
@@ -849,7 +879,8 @@ async function clearChatRowIfLeft(tabId, rawUrl, inTabPostLane = false) {
   const coworkOwner = await admittedCowork(tabId);
   if (rawUrl !== undefined && (coworkOwner || surface === 'cowork')
       && await currentTabUrl(tabId) !== url) return;
-  const coworkSession = surface === 'cowork' && coworkSignals.pageSessionId(url);
+  // A bound chat (a claude.ai/chat page claude.ai turned into the owner's Cowork session) shows that session as its /cowork page does.
+  const coworkSession = (surface === 'cowork' && coworkSignals.pageSessionId(url)) || coworkOwnerSession(coworkOwner, url);
   if (isChatPage(url) && !coworkOwner) return;
   if (coworkSession && coworkOwner?.sessionId === coworkSession) return;
   const hadChatGpt = chatGptReports.has(tabId) || chatGptTabPosts.has(tabId);
@@ -899,6 +930,10 @@ async function handleStateMessage(message, sender) {
   const snapshot = {...runtime.sanitizeSnapshot({ ...original, url: sender.tab?.url }),
     ...(nativeGrok?{grok_native_dom_pair:pair,grok_history_document_epoch:original.grok_history_document_epoch,grok_history_source_available:original.grok_history_source_available,url:original.url}:{})};
   if (!snapshot.provider) return { ok: false };
+  // A claude.ai/chat page bound to its Cowork session is that session's page (content-watch.js sends no snapshot there): a
+  // snapshot from it that was on its way when the page became bound is not delivered, so it cannot replace the Cowork row.
+  if (snapshot.provider === 'claude' && coworkOwnerSession(await admittedCowork(tabId), sender.tab?.url)
+    && !coworkSignals.pageSessionId(sender.tab?.url)) return { ok: false };
   const nativeGeminiReceipt = snapshot.provider === 'gemini' && original.gemini_history_snapshot_receipt_requested === true;
   const geminiDOMWork = snapshot.provider === 'gemini' && original.gemini_dom_working === true
     && sender.frameId === 0 && snapshot.generating && snapshot.body_consent && snapshot.gemini_response_id
@@ -1043,15 +1078,18 @@ function isClaudeOrigin(rawUrl) {
   }
 }
 
-// Whether the claude.ai page scripts are already running in this tab's page.
+// Which claude.ai page scripts already run in this tab's page: the Cowork and tool observers, and
+// the bound-chat Cowork observer (0.6.0).
 async function claudeWebPageScriptsPresent(tabId) {
   const results = await chrome.scripting.executeScript({
     target: { tabId },
     world: 'MAIN',
-    func: () => typeof globalThis.__orchestraCoworkWatchCleanup === 'function'
+    func: () => [typeof globalThis.__orchestraCoworkWatchCleanup === 'function'
       && typeof globalThis.__orchestraClaudeBrowserToolCleanup === 'function',
+    typeof globalThis.__orchestraCoworkChatCleanup === 'function'],
   });
-  return Boolean(results && results[0] && results[0].result === true);
+  const result = results && results[0] && results[0].result;
+  return { observers: Array.isArray(result) && result[0] === true, chat: Array.isArray(result) && result[1] === true };
 }
 
 // A tab opened before the extension was installed or updated has none of its scripts (or old
@@ -1069,11 +1107,14 @@ async function ensureTabRuntime(tab) {
         // loaded, while the declared page scripts are already running and may be holding the
         // task's first history. Those are never replaced; page scripts are injected only into a
         // page that has none (a tab opened before the extension was installed).
-        if (!(await claudeWebPageScriptsPresent(tab.id))) {
-          // Page scripts first, so they are listening when the relay announces watching is on.
+        const present = await claudeWebPageScriptsPresent(tab.id);
+        if (!present.observers || !present.chat) {
+          // Page scripts first, so they are listening when the relay announces watching is on. A page
+          // that runs the older observers gets only the bound-chat observer; that observer replaces
+          // any copy of itself it finds.
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
-            files: [...CLAUDE_WEB_PAGE_FILES],
+            files: present.observers ? [...CLAUDE_CHAT_PAGE_FILES] : [...CLAUDE_WEB_PAGE_FILES],
             world: 'MAIN',
           });
         }
@@ -1378,9 +1419,11 @@ async function currentCoworkPermissionAuthority(tabId, payload) {
 async function currentCoworkQueryLimitAuthority(tabId, payload) {
   const normalized=coworkSignals?.normalizeQueryLimitPacket({...payload,tab_id:tabId},{requireTab:true});
   if(!normalized||closedTabs.has(tabId))return null;
+  // A /cowork/<cse> page is its own session's; a bound /chat page's packet names its chat's binding (cowork-chat-main.js).
+  const pageSession=url=>coworkSignals.boundPageSessionId(url,normalized.chat_binding);
   const flags=await chrome.storage.local.get(runtime.SEND_METADATA_KEY);
   const url=await currentTabUrl(tabId);
-  if(closedTabs.has(tabId)||url!==normalized.url||coworkSignals.pageSessionId(url)!==normalized.session_id
+  if(closedTabs.has(tabId)||url!==normalized.url||pageSession(url)!==normalized.session_id
     ||runtime.isMetadataEnabled(flags)!==normalized.metadata_consent)return null;
   // The isolated document read is last: no awaited tab/config work follows it.
   let current;
@@ -1389,8 +1432,28 @@ async function currentCoworkQueryLimitAuthority(tabId, payload) {
   }));}catch(_){return null;}
   if(closedTabs.has(tabId)||!current||Object.keys(current).some(k=>!['metadata_consent','metadata_source_epoch','page_url'].includes(k))
     ||current.metadata_consent!==normalized.metadata_consent||current.metadata_source_epoch!==normalized.metadata_source_epoch
-    ||current.page_url!==normalized.url||coworkSignals.pageSessionId(current.page_url)!==normalized.session_id)return null;
+    ||current.page_url!==normalized.url||pageSession(current.page_url)!==normalized.session_id)return null;
   return normalized;
+}
+
+// A bound /chat page's metadata consent (cowork-chat-main.js), under which its session's turn results' cost statements ride
+// (cowork-watch-signals.js projectResultCost; Orchestra serves the turn's tokens and cost only from a post stating it). The
+// relay's statement stands only while the metadata switch is on and the page's document still states that consent revision
+// (CHAT_WATCH_METADATA_SOURCE); otherwise the post carries no cost statement and states the consent off. An unanswered document
+// read states nothing about the consent: the post goes without the statement and without costs, and Orchestra keeps what it held.
+async function currentCoworkMetadataAuthority(tabId, payload) {
+  const withoutCosts = out => ({ ...out, events: Array.isArray(out.events) ? out.events.map(coworkSignals.withoutResultCost) : out.events });
+  if (!Object.hasOwn(payload, 'metadata_consent')) return withoutCosts(payload);
+  if (payload.metadata_consent !== true) return withoutCosts({ ...payload, metadata_consent: false });
+  const consent = beginConsentRead([runtime.SEND_METADATA_KEY]);
+  if (!runtime.isMetadataEnabled(consent.resolve(await consent.pending))) return withoutCosts({ ...payload, metadata_consent: false });
+  let current;
+  try { current = await new Promise(resolve => chrome.tabs.sendMessage(tabId, { type: 'CHAT_WATCH_METADATA_SOURCE' }, { frameId: 0 }, value => {
+    try { resolve(chrome.runtime.lastError ? null : value); } catch (_) { resolve(null); }
+  })); } catch (_) { current = null; }
+  if (!current) { const { metadata_consent, metadata_source_epoch, ...unstated } = payload; return withoutCosts(unstated); }
+  return current.metadata_consent === true && current.metadata_source_epoch === payload.metadata_source_epoch
+    ? payload : withoutCosts({ ...payload, metadata_consent: false });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1399,7 +1462,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender.tab && sender.tab.id;
   let senderOrigin = '';
   try { senderOrigin = new URL(sender.url || (sender.tab && sender.tab.url) || '').origin; } catch (_) {}
-  const sessionId = coworkSignals && coworkSignals.pageSessionId(p.url);
+  // A /cowork/<cse> page is its own session; a /chat/<uuid> page only through the binding beside its packet (cowork-chat-main.js:
+  // the page's own responses state that claude.ai turned the chat into that session).
+  const binding = coworkSignals && !coworkSignals.pageSessionId(p.url) ? coworkSignals.cleanChatBinding(p.chat_binding) : null;
+  const withdrawn = !!binding && p.chat_binding_withdrawn === true;
+  const pageSession = url => binding ? coworkSignals.boundPageSessionId(url, binding) : coworkSignals.pageSessionId(url);
+  const sessionId = coworkSignals && pageSession(p.url);
   // The tab's current URL is authoritative, exactly as on the Code route: after an in-app
   // (pushState) move — /new -> /cowork/local_… -> /cowork/cse_… on a fresh send, or a sidebar
   // click into a session — the sender's frame URL can still name the page the content script was
@@ -1407,11 +1475,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const senderPageUrl = (sender.tab && sender.tab.url) || sender.url || '';
   if (!Number.isInteger(tabId) || senderOrigin !== 'https://claude.ai'
     || p.provider !== 'claude' || !sessionId || sessionId !== p.session_id
-    || coworkSignals.pageSessionId(senderPageUrl) !== sessionId
+    || pageSession(senderPageUrl) !== sessionId
     || !Array.isArray(p.events) || p.events.length > coworkSignals.MAX_EVENTS) {
     sendResponse({ ok: false, error: 'invalid Cowork source' });
     return false;
   }
+  if (binding) { boundChatSessions.delete(binding.chat_id); boundChatSessions.set(binding.chat_id, binding.session_id);
+    while (boundChatSessions.size > 200) boundChatSessions.delete(boundChatSessions.keys().next().value); }
   // Admission, rather than receipt of this message, decides which row owns the tab.
   const title = typeof p.title === 'string' ? p.title.slice(0, 500) : '';
   const body = {
@@ -1432,37 +1502,54 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return queueChatGptTabPost(tabId, async () => {
       if (closedTabs.has(tabId)) return { ok: false };
       const liveUrl = await currentTabUrl(tabId);
-      if (liveUrl && coworkSignals.pageSessionId(liveUrl) !== sessionId) return { ok: false };
+      if (liveUrl && pageSession(liveUrl) !== sessionId) return { ok: false };
       if (liveUrl) await clearChatRowIfLeft(tabId, liveUrl, true);
       if (closedTabs.has(tabId)) return { ok: false };
       const currentUrl = await currentTabUrl(tabId);
-      if (currentUrl && coworkSignals.pageSessionId(currentUrl) !== sessionId) return { ok: false };
+      if (currentUrl && pageSession(currentUrl) !== sessionId) return { ok: false };
       // The page title is page text: it is sent only while the live reply streaming opt-in is on.
       const bodyOn = await streamBodyOptedIn();
-      const titled = { ...body, stream_optin: bodyOn && p.stream_optin === true, ...(bodyOn && p.stream_optin === true && p.content ? { content: p.content } : {}), ...(bodyOn && title ? { title } : {}) };
+      let titled = { ...body, stream_optin: bodyOn && p.stream_optin === true, ...(bodyOn && p.stream_optin === true && p.content ? { content: p.content } : {}), ...(bodyOn && title ? { title } : {}) };
       delete titled.native_child_permission_metadata;
       delete titled.native_child_permission_body;
       delete titled.native_query_limit_metadata;
+      titled = await currentCoworkMetadataAuthority(tabId, titled);
       if(p.native_child_permission_metadata&&Date.now()-permissionReceivedAt<=15000){const permission={...p.native_child_permission_metadata,tab_id:tabId};await deliver('/api/browser-chats/cowork-child-permissions',permission,{timeoutMs:CLAUDE_WEB_TIMEOUT_MS,coworkMetadataConsentEpoch:designMetadataConsentEpoch});}
       if(sender.frameId===0&&p.native_query_limit_metadata&&Date.now()-permissionReceivedAt<=15000){const quota={...p.native_query_limit_metadata,tab_id:tabId};await deliver('/api/browser-chats/cowork-query-limits',quota,{timeoutMs:CLAUDE_WEB_TIMEOUT_MS,coworkMetadataConsentEpoch:designMetadataConsentEpoch});}
       const outboundUrl = await currentTabUrl(tabId);
-      if (closedTabs.has(tabId) || (outboundUrl && coworkSignals.pageSessionId(outboundUrl) !== sessionId)) {
+      if (closedTabs.has(tabId) || (outboundUrl && pageSession(outboundUrl) !== sessionId)) {
         return { ok: false };
       }
       const delivery = await deliver('/api/browser-chats/cowork-events', titled, { timeoutMs: CLAUDE_WEB_TIMEOUT_MS });
       if (delivery.ok) {
+        // Orchestra accepted the post: it is following the watched Cowork tabs (the hidden-tab pulse below).
+        noteWatchAccepted();
         if(sender.frameId===0&&bodyOn&&p.native_child_permission_body&&Date.now()-permissionReceivedAt<=15000){
           const rich=globalThis.__orchestraCoworkPermissionBodySignals?.normalizeBodyPacket(p.native_child_permission_body,{tabId});
           if(rich)await deliver('/api/browser-chats/cowork-child-permission-body',rich,{timeoutMs:CLAUDE_WEB_TIMEOUT_MS,coworkMetadataConsentEpoch:designMetadataConsentEpoch,coworkBodyConsentEpoch:designBodyConsentEpoch});
         }
-        await rememberCowork(tabId, sessionId);
+        // A bound chat's owner keeps its chat, so the tab's later moves inside that chat keep the Cowork row; a withdrawn
+        // binding's does not, so the chat's ordinary row can come back.
+        await rememberCowork(tabId, sessionId, binding && !withdrawn ? binding.chat_id : '');
+        if (binding && !withdrawn) { chatGptReports.delete(tabId); tabStates.delete(tabId); }
         const afterPostUrl = await currentTabUrl(tabId);
-        if (afterPostUrl && coworkSignals.pageSessionId(afterPostUrl) !== sessionId) {
+        if (afterPostUrl && pageSession(afterPostUrl) !== sessionId) {
           await clearChatRowIfLeft(tabId, afterPostUrl, true);
+        }
+        // Orchestra's word that this bound pair's row still holds outstanding work (server.js observation_hold): the accepted post
+        // keeps the tab watched as a page's own records do (the hidden-tab pulse below), for a post with no record too, so a Done
+        // row with a job still running or a wake still pending keeps its hidden tab read. Once the row settles, the answers say so
+        // and the watch lapses.
+        if (binding && !withdrawn && delivery.observation_hold === true && sender.frameId === 0) {
+          const shown = await currentTabUrl(tabId);
+          if (!closedTabs.has(tabId) && pageSession(shown) === sessionId) await noteWatchObservation(tabId, shown);
         }
       }
       recordClaudeWebDelivery(delivery);
-      return { ok: delivery.ok };
+      // Orchestra's word that this bound page's history post did not join what it holds, and whether its row still holds
+      // outstanding work: the relay tells the page.
+      return { ok: delivery.ok, ...(delivery.ok && delivery.history_reset === true ? { history_reset: true } : {}),
+        ...(delivery.ok && typeof delivery.observation_hold === 'boolean' ? { observation_hold: delivery.observation_hold } : {}) };
     });
   });
   coworkPostQueues.set(key, pending);
@@ -1490,4 +1577,291 @@ chrome.runtime.onMessage.addListener((message,sender,sendResponse)=>{
   rememberChatGptHistoryWithdrawal(p);if(!chatgptHistoryPacketCurrent(p)){sendResponse({ok:false,error:'Retired ChatGPT history request'});return false;}
   orderedP29Post(p29ToolQueues,tabId,async()=>{if(closedTabs.has(tabId)||!chatgptHistoryPacketCurrent(p))return{ok:false};const result=await deliver('/api/browser-chats/chatgpt-history',p,{chatgptBodyConsentEpoch:capturedBody,chatgptMetadataConsentEpoch:capturedMetadata});return{ok:result.ok};})
     .then(sendResponse,()=>{try{sendResponse({ok:false});}catch(_){}});return true;
+});
+
+// ── Watched Cowork tabs: the hidden-tab pulse and the discard hold ──────────────────────────────
+// Chrome runs a hidden page's timers about once a second and, after five hidden minutes, once a minute; macOS marks every tab
+// of a covered or minimized window hidden the same way. A bound chat's page script (cowork-chat-main.js) re-reads its session
+// on its own timer, which would stall there. This worker's timers are not slowed while it is awake, so it sends each watched
+// Cowork tab CHAT_WATCH_PULSE every WATCH_PULSE_MS; the relay hands it to the page script as `chat-watch-pulse`, which runs
+// the read that is due. A pulse carries no data and grants nothing: the page script keeps its own consent and route checks, and
+// a tab that cannot answer (closed, discarded or frozen by Chrome) stays unread and lapses through Orchestra's own checks.
+//
+// A tab is watched while its top frame keeps sending a Cowork session's own records for the page it still shows (a
+// claude.ai/cowork/… page, or a bound chat) and Orchestra keeps accepting them; each watch lapses after WATCH_TTL_MS. A bound
+// chat posts only what is new, so Orchestra's answer to each of its posts states whether its row still holds outstanding work
+// (`observation_hold`), and an accepted post so answered counts as a record of the tab (the Cowork handler above). While a tab
+// is watched this worker stays awake (syncKeepAlive) to run the pulse, and the tab is kept out of Chrome's automatic
+// discarding, because a discarded page has no page script left to pulse. A tab whose autoDiscardable was already false is
+// left alone; a tab this worker held gets autoDiscardable back when it stops being watched. Holds are kept in storage.local so
+// a worker restart or extension reload can still release them, and are dropped at browser start, when every tab they named is
+// gone. Each change between Chrome reporting a watched tab frozen or discarded and running again is stated to Orchestra
+// (coworkTabStateStatement): ids and the state word only.
+const WATCH_PULSE_MS = 5000;
+const WATCH_TTL_MS = 15 * 60 * 1000;
+const WATCH_SAVE_MS = 30000;
+const WATCH_STORE_KEY = 'chatWatchWatchedTabs';
+/** @type {Map<number, { route: string, at: number, held: boolean, unpulsed?: string }>} */
+const watchedTabs = new Map();
+// Each bound chat's Cowork session, as its accepted packets stated it (chat id -> session id).
+const boundChatSessions = new Map();
+let watchLoad = null, watchPulseTimer = null, watchPulseRunning = false, watchAcceptedAt = 0, watchSavedAt = 0, watchEpoch = 0;
+
+// The Cowork session a tab shows, as one key per session; '' for anything else.
+function watchRouteKey(raw) {
+  const session = coworkSignals?.pageSessionId(raw) || boundChatSessions.get(coworkSignals?.pageChatId(raw) || '');
+  return session ? `cowork:${session}` : '';
+}
+function watchLive(now = Date.now()) { return now - watchAcceptedAt <= WATCH_TTL_MS; }
+function loadWatchedTabs() {
+  const epoch = watchEpoch;
+  if (!watchLoad) watchLoad = (async () => {
+    try {
+      const stored = (await chrome.storage.local.get(WATCH_STORE_KEY))?.[WATCH_STORE_KEY];
+      // A browser start that cleared the state while this read was pending wins over the read.
+      if (epoch !== watchEpoch || !stored || typeof stored !== 'object') return;
+      if (Number.isFinite(stored.accepted_at)) watchAcceptedAt = Math.max(watchAcceptedAt, stored.accepted_at);
+      for (const [id, entry] of Object.entries(stored.tabs || {})) {
+        const tabId = Number(id);
+        if (!Number.isInteger(tabId) || watchedTabs.has(tabId) || !entry || typeof entry.route !== 'string') continue;
+        watchedTabs.set(tabId, { route: entry.route, at: Number(entry.at) || 0, held: entry.held === true });
+      }
+    } catch (_) { /* storage unavailable: start empty */ }
+  })();
+  return watchLoad;
+}
+function saveWatchedTabs(force = false) {
+  const now = Date.now();
+  if (!force && now - watchSavedAt < WATCH_SAVE_MS) return;
+  watchSavedAt = now;
+  const tabs = {};
+  for (const [tabId, entry] of watchedTabs) tabs[tabId] = { route: entry.route, at: entry.at, held: entry.held };
+  try { Promise.resolve(chrome.storage.local.set({ [WATCH_STORE_KEY]: { tabs, accepted_at: watchAcceptedAt } })).catch(() => {}); } catch (_) {}
+}
+async function watchTab(tabId) {
+  try { return (await chrome.tabs.get(tabId)) || null; } catch (_) { return null; }
+}
+async function setAutoDiscardable(tabId, value) {
+  try { return !!(await chrome.tabs.update(tabId, { autoDiscardable: value })); } catch (_) { return false; }
+}
+async function holdWatchedTab(tabId, tab) {
+  const entry = watchedTabs.get(tabId);
+  if (!entry || entry.held || tab?.autoDiscardable !== true) return;
+  // Record the hold before taking it, so a worker that stops in between still releases it.
+  entry.held = true; saveWatchedTabs(true);
+  if (!(await setAutoDiscardable(tabId, false)) && watchedTabs.get(tabId) === entry) { entry.held = false; saveWatchedTabs(true); }
+}
+async function releaseWatchedTab(tabId, tab, expected = null) {
+  const entry = watchedTabs.get(tabId);
+  // A newer watch of the same tab (another route) is not the one being released.
+  if (!entry || (expected && entry !== expected)) return;
+  watchedTabs.delete(tabId); saveWatchedTabs(true);
+  if (!entry.held) return;
+  const current = tab || await watchTab(tabId);
+  // Only this worker's own false is undone; a value someone changed since is left as it is.
+  if (current && current.autoDiscardable === false) await setAutoDiscardable(tabId, true);
+}
+function syncWatchPulse() {
+  const on = watchedTabs.size > 0 && watchLive();
+  if (on && watchPulseTimer == null) {
+    watchPulseTimer = setInterval(() => { pulseWatchedTabs().catch(() => {}); }, WATCH_PULSE_MS);
+  } else if (!on && watchPulseTimer != null) { clearInterval(watchPulseTimer); watchPulseTimer = null; }
+}
+// Chrome's own report on a watched Cowork tab, stated to Orchestra: each change between Chrome reporting the tab frozen or
+// discarded (its page runs nothing, so it reads nothing) and running again, with the tab and the session its route names.
+// Orchestra serves the session's row unknown at once when every page of it is so reported while its own work is pending, and a
+// post of the page ends the report. Not a page observation; a lost report leaves Orchestra's own bound on a page's silence.
+async function coworkTabStateStatement(tabId, route, state) {
+  try {
+    const sessionId = typeof route === 'string' && route.startsWith('cowork:') ? route.slice('cowork:'.length) : '';
+    if (!sessionId || !Number.isInteger(tabId) || tabId <= 0 || !['frozen', 'discarded', 'running'].includes(state)) return;
+    await deliver('/api/browser-chats/cowork-tab-state', { tab_id: tabId, session_id: sessionId, state });
+  } catch (_) { /* a lost report leaves Orchestra's own bound */ }
+}
+async function pulseWatchedTabs() {
+  if (watchPulseRunning) return;
+  watchPulseRunning = true;
+  try {
+    await loadWatchedTabs();
+    // Every tab, not only claude.ai pages: a watched tab that navigated to another site still has a hold to return.
+    let tabs;
+    try { tabs = await chrome.tabs.query({}); } catch (_) { tabs = null; }
+    if (!Array.isArray(tabs)) return; // An unreadable tab list proves nothing about any watched tab.
+    const now = Date.now(), live = watchLive(now), byId = new Map(tabs.map(tab => [tab.id, tab]));
+    for (const [tabId, entry] of [...watchedTabs]) {
+      if (watchedTabs.get(tabId) !== entry) continue; // Replaced while this pass awaited.
+      const tab = byId.get(tabId);
+      if (!tab || closedTabs.has(tabId)) { watchedTabs.delete(tabId); saveWatchedTabs(true); continue; } // Closed: nothing to restore.
+      if (!live || now - entry.at > WATCH_TTL_MS || watchRouteKey(tab.url) !== entry.route) { await releaseWatchedTab(tabId, tab, entry); continue; }
+      await holdWatchedTab(tabId, tab);
+      // No document to deliver to in a discarded or frozen tab; its observation lapses honestly.
+      const unpulsed = tab.discarded ? 'discarded' : tab.frozen ? 'frozen' : '';
+      if (unpulsed !== (entry.unpulsed || '')) {
+        const before = entry.unpulsed || '';
+        entry.unpulsed = unpulsed;
+        if (unpulsed || before) coworkTabStateStatement(tabId, entry.route, unpulsed || 'running').catch(() => {});
+      }
+      if (unpulsed) continue;
+      try {
+        chrome.tabs.sendMessage(tabId, { type: 'CHAT_WATCH_PULSE' }, { frameId: 0 }, () => { try { void chrome.runtime.lastError; } catch (_) {} });
+      } catch (_) { /* the tab went away between the query and the send */ }
+    }
+    saveWatchedTabs();
+  } finally {
+    watchPulseRunning = false;
+    syncWatchPulse();
+    if (!watchedTabs.size || !watchLive()) syncKeepAlive().catch(() => {});
+  }
+}
+async function noteWatchObservation(tabId, url) {
+  const route = watchRouteKey(url);
+  if (!Number.isInteger(tabId) || !route || closedTabs.has(tabId)) return;
+  await loadWatchedTabs();
+  const prior = watchedTabs.get(tabId);
+  // Another session in the same tab is a new watch: the old route's hold is released first.
+  if (prior && prior.route !== route) await releaseWatchedTab(tabId);
+  const entry = watchedTabs.get(tabId) || { route, at: 0, held: false };
+  const added = !watchedTabs.has(tabId);
+  entry.at = Date.now();
+  watchedTabs.set(tabId, entry);
+  saveWatchedTabs(added);
+  if (added) { syncWatchPulse(); syncKeepAlive().catch(() => {}); }
+}
+// Orchestra accepted a Cowork post (the COWORK_EVENTS handler): watching is live again for the tabs that are watched.
+function noteWatchAccepted() {
+  const resumed = !watchLive();
+  watchAcceptedAt = Date.now();
+  if (!resumed) return;
+  loadWatchedTabs().then(() => { saveWatchedTabs(true); syncWatchPulse(); syncKeepAlive().catch(() => {}); }).catch(() => {});
+}
+async function watchKeepsAwake() {
+  await loadWatchedTabs();
+  return watchedTabs.size > 0 && watchLive();
+}
+function resumeWatchPulse() {
+  loadWatchedTabs().then(() => { syncWatchPulse(); if (watchPulseTimer != null) pulseWatchedTabs().catch(() => {}); }).catch(() => {});
+}
+
+// Chrome stops this worker after about 30 s without events. While a Cowork tab is watched, a 30 s alarm wakes it (the only
+// timer that fires in a stopped worker) and a 20 s call to a trivial extension API keeps an awake worker from reaching that limit.
+const KEEPALIVE_ALARM = 'chatwatch-keepalive';
+let keepAliveTimer = null, keepAliveSyncGeneration = 0;
+function pingKeepAlive() {
+  try { chrome.runtime.getPlatformInfo(() => {}); } catch (_) { /* a partial runtime */ }
+}
+async function syncKeepAlive() {
+  const generation = ++keepAliveSyncGeneration;
+  const on = await watchKeepsAwake();
+  if (generation !== keepAliveSyncGeneration) return;
+  if (on) {
+    try { await chrome.alarms?.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 }); } catch (_) { /* alarms unavailable */ }
+    if (generation !== keepAliveSyncGeneration) return;
+    if (keepAliveTimer == null) keepAliveTimer = setInterval(pingKeepAlive, 20000);
+  } else {
+    try { await chrome.alarms?.clear(KEEPALIVE_ALARM); } catch (_) { /* alarms unavailable */ }
+    if (generation !== keepAliveSyncGeneration) return;
+    if (keepAliveTimer != null) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
+  }
+}
+function watchListen(event, handler) { try { event?.addListener(handler); } catch (_) { /* an extension API this browser lacks */ } }
+watchListen(chrome.alarms?.onAlarm, alarm => {
+  if (alarm?.name !== KEEPALIVE_ALARM) return;
+  syncKeepAlive().then(() => { if (keepAliveTimer != null) pingKeepAlive(); }).catch(() => {});
+  // Resume the watched tabs' pulse after this worker was stopped.
+  resumeWatchPulse();
+});
+watchListen(chrome.runtime?.onMessage, (message, sender) => {
+  if (message?.type !== 'COWORK_EVENTS' || sender?.frameId !== 0 || !Number.isInteger(sender.tab?.id)) return false;
+  // A Cowork page sends empty batches (its discovery row, a switch notice, a bound chat's keep-alive); only a session's own
+  // records mean the page is reading it.
+  if (!(Array.isArray(message.payload?.events) && message.payload.events.length)) return false;
+  noteWatchObservation(sender.tab.id, sender.tab.url).catch(() => {});
+  return false;
+});
+watchListen(chrome.tabs?.onRemoved, tabId => {
+  if (!watchedTabs.delete(tabId)) return;
+  saveWatchedTabs(true); syncWatchPulse();
+});
+// A browser start leaves none of the tabs a stored hold names (tab ids are reused across sessions).
+watchListen(chrome.runtime?.onStartup, () => {
+  watchEpoch++; watchedTabs.clear(); watchAcceptedAt = 0; watchLoad = Promise.resolve();
+  saveWatchedTabs(true); syncWatchPulse();
+});
+resumeWatchPulse();
+
+// ── Cowork in the Claude desktop app ─────────────────────────────────────────────────────────
+// A Cowork task of the Claude desktop app runs in the cloud and shows no Chrome tab. For each such task Orchestra lists (only
+// while its Settings box "Claude Desktop Cowork background reads" is ticked: otherwise Orchestra lists none),
+// desktop-cowork-background.js reads the task's own records from claude.ai with this browser's claude.ai sign-in and posts what
+// it read to the local Orchestra that listed it, which authorizes every read of the task. The observation's text (`content`,
+// `native_title`) goes only while Live reply streaming is on and the task's own Share step is on in Orchestra (its
+// `stream_optin`); its model, effort, token and cost statements only while the metadata switch is on
+// (runtime-contract.js desktopCoworkPayloadWhenEnabled, applied below at the outbound boundary, after the last await). The
+// alarm wakes this worker every 30 s for it; while a task has new records it is read every POLL_MS.
+const desktopCoworkApi = globalThis.__orchestraDesktopCoworkBackground;
+const DESKTOP_COWORK_ALARM = 'chatwatch-desktop-cowork';
+const DESKTOP_COWORK_OBSERVATION = '/api/browser-chats/desktop-cowork/observation';
+const desktopCowork = desktopCoworkApi?.create({
+  signals: coworkSignals,
+  contentSignals: globalThis.__orchestraCodeWatchSignals,
+  providerFetch: (url, options) => fetch(url, options),
+  accountIdentity: desktopCoworkApi.readSignedInAccount,
+  connect: async signal => {
+    const creds = await loadCredentials();
+    if (!creds || signal.aborted) return null;
+    const base = localApiBase(creds.apiBase);
+    if (!base || base !== creds.apiBase) return null;
+    return async (path, data, ownerSignal) => {
+      const requestSignal = AbortSignal.any([ownerSignal, AbortSignal.timeout(4000)]);
+      const options = {
+        method: data === undefined ? 'GET' : 'POST',
+        headers: { 'X-Browser-Chat-Token': creds.credential },
+        credentials: 'omit', redirect: 'error', cache: 'no-store', signal: requestSignal,
+      };
+      if (data !== undefined) {
+        let body = data;
+        if (path === DESKTOP_COWORK_OBSERVATION) {
+          const consent = beginConsentRead();
+          body = runtime.desktopCoworkPayloadWhenEnabled(consent.resolve(await consent.pending), data);
+        }
+        options.headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify(body);
+      }
+      const reply = await fetch(base + path, options);
+      if (reply.status === 401 && cachedCredentials === creds) cachedCredentials = null;
+      return desktopCoworkApi.readJson(reply, 64 * 1024);
+    };
+  },
+});
+let desktopCoworkTimer = null, desktopCoworkPolling = false;
+async function pollDesktopCowork() {
+  if (!desktopCowork || desktopCoworkPolling) return;
+  desktopCoworkPolling = true;
+  try {
+    const pending = await desktopCowork.tick();
+    if (pending && desktopCoworkTimer === null) {
+      desktopCoworkTimer = setInterval(() => { void pollDesktopCowork(); }, desktopCoworkApi.POLL_MS);
+    } else if (!pending && desktopCoworkTimer !== null) {
+      clearInterval(desktopCoworkTimer);
+      desktopCoworkTimer = null;
+    }
+  } finally {
+    desktopCoworkPolling = false;
+  }
+}
+function startDesktopCowork() {
+  if (!desktopCowork) return;
+  Promise.resolve().then(() => chrome.alarms.get(DESKTOP_COWORK_ALARM)).then(alarm => {
+    if (!alarm) return chrome.alarms.create(DESKTOP_COWORK_ALARM, { periodInMinutes: 0.5 });
+  }).catch(() => {});
+  void pollDesktopCowork();
+}
+watchListen(chrome.alarms?.onAlarm, alarm => {
+  if (alarm?.name === DESKTOP_COWORK_ALARM && desktopCoworkTimer === null) void pollDesktopCowork();
+});
+watchListen(chrome.runtime?.onStartup, startDesktopCowork);
+watchListen(chrome.runtime?.onInstalled, startDesktopCowork);
+// Another Orchestra address or token ends the reads made for the old one.
+watchListen(chrome.storage?.onChanged, (changes, area) => {
+  if (area === 'local' && [STORAGE_KEYS.apiBase, STORAGE_KEYS.credential].some(key => Object.hasOwn(changes, key))) desktopCowork?.stop();
 });

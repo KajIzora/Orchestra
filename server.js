@@ -54,6 +54,7 @@ if (require.main === module) {
 
 const storage = require('./lib/storage');
 const { createRecoveryNotice, startFileAccessGuard } = require('./lib/file_access_watchdog');
+const { startThreadPoolRefresh } = require('./lib/thread_pool_refresh');
 const { VENDOR_REQUEST_OPTINS, vendorRequestOptinsForced, vendorRequestOptinsForcedOff,
   chatGptSubagentStatusOptin, claudeCoworkBackgroundReadsOptin, GROK_ACCOUNT_PERIOD_OPTIN, GROK_CURSOR_ACCOUNT_PERIOD_OPTIN,
   AGY_CLI_ACCOUNT_LIMITS_OPTIN } = require('./lib/vendor_request_optins');
@@ -203,7 +204,9 @@ const {
   readCodexApprovals,
 } = require('./lib/codex_approval_log');
 const { createClaudeHookStore, normalizeSessionId, normalizeEventName: normalizeClaudeHookEventName } = require('./lib/claude_hook_store');
-const { OTEL_PATH: CLAUDE_OTEL_PATH, parseClaudeToolDecisions, claudeToolDecisionInstallSettings } = require('./lib/claude_tool_decision');
+const { OTEL_PATH: CLAUDE_OTEL_PATH, parseClaudeToolDecisions, claudeToolDecisionInstallSettings,
+  claudeTelemetryBoardsToCheck, claudeTelemetryElsewhere } = require('./lib/claude_tool_decision');
+const { probeOrchestraBoard } = require('./lib/orchestra_board_probe');
 const { getClaudeTaskAppHookScript } = require('./lib/claude_hook_script');
 const { buildHookForwarderBlock, hookScriptHasSummarizerGuard } = require('./lib/hook_forwarder');
 const { createGeminiHookStore, isGeminiFreshGenerationEvent, AGY_CANCEL_CONFIRM_MS, normalizeEventName: normalizeGeminiHookEventName } = require('./lib/gemini_hook_store');
@@ -303,6 +306,7 @@ const { createDesktopCoworkTracker, isDesktopCoworkChromeWatch,
 const { readDesktopCoworkConversationOwner, readDesktopCoworkLiveAccount } = require('./lib/claude_desktop_cowork_owner');
 const { registerDesktopCoworkExtensionRoutes } = require('./lib/claude_desktop_cowork_routes');
 const { startDesktopCoworkObserver } = require('./lib/claude_desktop_cowork_observer');
+const { runBackendExitHooks } = require('./lib/backend_exit_hooks');
 const CODE_CACHE_SOURCE = 'claude-code-cloud-native-cache';
 const { createChatGptServerTracker } = require('./lib/chatgpt_server_conversation_tracker');
 const { isChatGptServerTracking, chatGptServerLinkFields, chatGptServerLocationLabel, applyChatGptServerSnapshot,
@@ -1999,24 +2003,65 @@ function ensureClaudeHookCommand(settings, eventName) {
   settings.hooks = hooks;
 }
 
-function ensureLocalClaudeHooksInstalled(options = {}) {
+// Settings says "update needed" with this reason while ~/.claude/settings.json's Orchestra approval-telemetry lines
+// name another board than this one, so a board whose approval events moved to an install elsewhere shows it.
+function claudeApprovalTelemetryReason(apiBase) {
+  let settings = null;
+  try { settings = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS_JSON_ABS, 'utf8')); } catch { return null; }
+  const elsewhere = claudeTelemetryElsewhere(settings, apiBase);
+  if (!elsewhere) return null;
+  return elsewhere.line === 'endpoint' ? `Claude approval events go to the Orchestra board at ${elsewhere.board}`
+    : `Claude's approval-event settings still name the Orchestra board at ${elsewhere.board}, `
+      + 'so this board gets no usable approval events';
+}
+
+// What Settings says when the approval-telemetry lines name another board address that may not be replaced now.
+const CLAUDE_TELEMETRY_BOARD_REFUSALS = {
+  'telemetry-owned-by-running-board': board => `Claude approval events currently go to the Orchestra board at ${board}; `
+    + 'install from that board or stop it first. Existing settings and hooks were preserved.',
+  'telemetry-board-unconfirmed': board => `Claude approval events currently go to ${board}, and Orchestra could not tell `
+    + 'whether an Orchestra board still runs there; try again, or stop whatever runs at that address first. '
+    + 'Existing settings and hooks were preserved.',
+};
+
+async function ensureLocalClaudeHooksInstalled(options = {}) {
   const profile = normalizeHookProfile(options.profile);
   const hookEvents = getHookEventsForProfile('claude', profile);
   // Validate everything we will touch before replacing either user settings or their hook script.
-  let settings = {};
-  if (fs.existsSync(CLAUDE_SETTINGS_JSON_ABS)) {
-    try { settings = JSON.parse(fs.readFileSync(CLAUDE_SETTINGS_JSON_ABS, 'utf8')); }
+  const readSettings = () => {
+    if (!fs.existsSync(CLAUDE_SETTINGS_JSON_ABS)) return { raw: null, settings: {} };
+    const raw = fs.readFileSync(CLAUDE_SETTINGS_JSON_ABS, 'utf8');
+    try { return { raw, settings: JSON.parse(raw) }; }
     catch {
       throw Object.assign(new Error('Claude settings contain invalid JSON; existing settings and hooks were preserved.'), { status: 409 });
     }
+  };
+  let { raw, settings } = readSettings();
+  const installOptions = { apiBase: options.apiBase, hookScript: CLAUDE_LOCAL_HOOK_SCRIPT_ABS, tokenFile: hookTokenFilePath() };
+  // Lines Orchestra wrote for another board address move here only when no Orchestra board runs there now: one short
+  // loopback status request to each such address (lib/orchestra_board_probe.js), carrying no token.
+  const boards = claudeTelemetryBoardsToCheck(settings, installOptions);
+  const boardStates = {};
+  if (boards.length) {
+    const probe = options.probeBoard || probeOrchestraBoard;
+    const answers = await Promise.all(boards.map(origin => Promise.resolve().then(() => probe(origin))
+      .catch(() => null)));
+    boards.forEach((origin, index) => {
+      boardStates[origin] = typeof answers[index]?.state === 'string' ? answers[index].state : 'unknown';
+    });
+    if (readSettings().raw !== raw) {
+      throw Object.assign(new Error('Claude settings changed while Orchestra was checking the board address they name; '
+        + 'existing settings and hooks were preserved. Try again.'), { status: 409, code: 'claude-settings-changed' });
+    }
   }
-  const prepared = claudeToolDecisionInstallSettings(settings, {
-    apiBase: options.apiBase, hookScript: CLAUDE_LOCAL_HOOK_SCRIPT_ABS, tokenFile: hookTokenFilePath(),
-  });
+  const prepared = claudeToolDecisionInstallSettings(settings, { ...installOptions, boardStates });
   if (!prepared.ok) {
     const detail = prepared.conflicts?.length ? ` (${prepared.conflicts.join(', ')})` : '';
-    throw Object.assign(new Error(`Claude tracking installation stopped: ${prepared.reason}${detail}. Existing settings and hooks were preserved.`),
-      { status: 409, code: prepared.reason, conflicts: prepared.conflicts });
+    const message = Object.hasOwn(CLAUDE_TELEMETRY_BOARD_REFUSALS, prepared.reason)
+      ? CLAUDE_TELEMETRY_BOARD_REFUSALS[prepared.reason](prepared.board)
+      : `Claude tracking installation stopped: ${prepared.reason}${detail}. Existing settings and hooks were preserved.`;
+    throw Object.assign(new Error(message),
+      { status: 409, code: prepared.reason, conflicts: prepared.conflicts, ...(prepared.board ? { board: prepared.board } : {}) });
   }
   let fileToken = '';
   try { fileToken = JSON.parse(fs.readFileSync(hookTokenFilePath(), 'utf8')).claude; } catch {}
@@ -4118,7 +4163,9 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
 
   app.get('/api/claude-hooks/status', (req, res) => {
     const localStatus = localSummaryHookStatus('claude');
-    res.json({ local: localStatus });
+    const reason = localStatus.installed
+      ? claudeApprovalTelemetryReason(`http://${HOST.includes(':') ? '[::1]' : '127.0.0.1'}:${port}`) : null;
+    res.json({ local: reason ? { ...localStatus, needs_reinstall: true, reinstall_reason: reason } : localStatus });
   });
 
   app.get('/api/claude-hooks/snapshots', (req, res) => {
@@ -4136,17 +4183,19 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
     res.json({ ok: true, events: hookEventLog.since('claude', req.query.since) });
   });
 
-  app.post('/api/claude-hooks/install-local', (req, res) => {
+  app.post('/api/claude-hooks/install-local', async (req, res) => {
     try {
       if (!['127.0.0.1', 'localhost', '0.0.0.0', '::', '::1'].includes(HOST)) {
         throw Object.assign(new Error('Local Claude approval tracking requires an Orchestra loopback listener.'), { status: 409 });
       }
       const apiBase = `http://${HOST.includes(':') ? '[::1]' : '127.0.0.1'}:${port}`;
-      const out = ensureLocalClaudeHooksInstalled({ profile: installProfileFromReq(req), apiBase });
+      const out = await ensureLocalClaudeHooksInstalled({ profile: installProfileFromReq(req), apiBase,
+        probeBoard: options.claudeTelemetryBoardProbe });
       res.json({ ok: true, ...out });
     } catch (err) {
       res.status(err.status || 500).json({ error: err.message || 'Failed to install local Claude hooks',
-        ...(err.code ? { code: err.code } : {}), ...(err.conflicts ? { conflicts: err.conflicts } : {}) });
+        ...(err.code ? { code: err.code } : {}), ...(err.conflicts ? { conflicts: err.conflicts } : {}),
+        ...(err.board ? { board: err.board } : {}) });
     }
   });
 
@@ -7395,6 +7444,9 @@ function startMainBoard(built, port, ephemeralServer, starting) {
   // 10-minute tick) (W92).
   agyHookScriptUpgrader.noteLocal();
   setInterval(() => { agyHookScriptUpgrader.noteLocal(); }, 10 * 60 * 1000).unref();
+  // O45: the cause. macOS strands an idle thread-pool worker and, once it is far enough behind, wakes no
+  // worker at all; waking every worker every 30 s keeps any from falling behind (lib/thread_pool_refresh.js).
+  startThreadPoolRefresh();
   // O45: notice when file access stops, save without it, and restart or say so (lib/file_access_watchdog.js).
   startFileAccessGuard({ dataDir: storage.DATA_DIR, storage, notices: built.recoveryNotice,
     saveHistory: () => liveFeedService.flushHistory(),
@@ -7890,6 +7942,9 @@ function startMainBoard(built, port, ephemeralServer, starting) {
   const shutdown = signal => {
     if(shutdownStarted)return shutdownPromise;
     shutdownStarted=true;
+    // The helper processes this backend started stop now, not after the drains: the desktop app follows its
+    // SIGTERM with SIGKILL 1.5 s later, which runs no code at all (lib/backend_exit_hooks.js).
+    runBackendExitHooks();
     shutdownPromise=(async()=>{
       console.log(`[server] received ${signal}, shutting down`);
       const pendingDrains=new Set();

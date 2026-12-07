@@ -13,7 +13,7 @@ Where each app appears in that window:
 
 | Provider | Apps |
 | --- | --- |
-| **Claude** | Claude Code in the terminal and in the Claude desktop app, Cowork on claude.ai in Chrome, and Cowork in the Claude desktop app (not in the public release yet) |
+| **Claude** | Claude Code in the terminal and in the Claude desktop app, Cowork on claude.ai in Chrome, and Cowork in the Claude desktop app |
 | **ChatGPT** | Codex in the terminal and in the ChatGPT desktop app, the ChatGPT app's Chat and Work in the cloud, ChatGPT in Chrome |
 | **Gemini** | Antigravity CLI, the Antigravity app, Gemini in Chrome |
 | **Grok** | Grok CLI |
@@ -24,7 +24,7 @@ What each app needs first:
 - **Claude Code, Codex and Antigravity:** Orchestra's hooks (see [Hooks](#hooks) below).
 - **Grok CLI, the ChatGPT app and terminal processes:** nothing. Orchestra reads the apps' own records on this Mac, and a process's Terminal or iTerm2 tab once macOS has granted Automation permission (it asks once).
 - **ChatGPT, Gemini and Cowork in Chrome:** the Orchestra Chat Watch extension (see [Browser watching](#browser-watching) below).
-- **Cowork in the Claude desktop app:** not in the public release yet; it needs a part of the Chrome extension that the public extension does not include (see below).
+- **Cowork in the Claude desktop app:** the Orchestra Chat Watch extension in a running Chrome signed in to the same Claude account, and the **Claude Desktop Cowork background reads** box in Settings (see below).
 
 ## Process watching
 
@@ -34,9 +34,9 @@ Orchestra checks the process by its ID (`ps -p <pid>`) and marks the task Done w
 
 Uses the **Orchestra Chat Watch** Chrome extension (`extensions/chat-watch/` in the public release). Load the unpacked extension in Chrome, keep Orchestra running, and pick the chat in the tracking window. Optional: set `BROWSER_CHAT_TOKEN` in the environment. The extension's README describes the data it observes and its privacy switches; by default it sends states, not prompt or reply text.
 
-It watches ChatGPT (chatgpt.com), Gemini (gemini.google.com) and Cowork on claude.ai. The public extension reads Cowork only on `claude.ai/cowork/…` pages. claude.ai can open a new Cowork session as a `claude.ai/chat/…` page; only the development build of the extension follows such a session as Cowork.
+It watches ChatGPT (chatgpt.com), Gemini (gemini.google.com) and Cowork on claude.ai, including a Cowork session that claude.ai opens as a `claude.ai/chat/…` page: the extension reads that session's records from claude.ai itself (read-only), because the page does not load them.
 
-**Cowork in the Claude desktop app** runs in the cloud, and it is not in the public release yet: Orchestra reads it through a part of the Chrome extension that the public extension does not include, so the "Claude Desktop Cowork background reads" box in Settings does nothing with it. With the development build of the extension, keep Chrome running with it and the same Claude account signed in, and tick that box. The [capabilities section](../README.md#current-capabilities-and-limits) lists the macOS permissions it uses and when its text is shown.
+**Cowork in the Claude desktop app** runs in the cloud, and Orchestra reads it through the Chrome extension: keep Chrome running with the extension and the same Claude account signed in, and tick **Claude Desktop Cowork background reads** in Settings. The extension then reads from claude.ai (read-only, with Chrome's sign-in) the records of each Cowork task Orchestra names, your account's id and organizations (to check that Chrome is signed in to the task's account) and your chat list (to find the task's session); with the box off it reads none of these. The [capabilities section](../README.md#current-capabilities-and-limits) lists the macOS permissions it uses and when its text is shown.
 
 ## Hooks
 

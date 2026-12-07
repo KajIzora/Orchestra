@@ -44,6 +44,9 @@
   function nativeChatGptHumanId(){
     if(!chatgptHistorySignals?.page(location.href))return '';
     const users=Array.from(document.querySelectorAll('[data-message-author-role="user"]')).slice(-1000),id=users.at(-1)?.getAttribute('data-message-id')||'';
+    // The 2026-11-09 thread states no message role on its nodes: its latest exchange's key is that exchange's user message id, once
+    // the exchange states a turn state and shows its user part (as the private build reads it, content-chatgpt.js).
+    if(!users.length){const turn=chatgptHistorySignals.projectDOMTurn?.(document);return turn&&turn.stated&&turn.user>0?turn.key:'';}
     return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)&&users.filter(e=>e.getAttribute('data-message-id')===id).length===1?id.toLowerCase():'';
   }
   function chatgptHistoryAuthority(){const authority=runtime.bodySource(streamingEnabled,location.href),metadata=runtime.metadataSource(metadataEnabled,location.href);
@@ -68,6 +71,25 @@
   window.addEventListener('chat-watch-chatgpt-history',forwardChatGptHistory);
   const chatgptHistoryHydrationTimer=chatgptHistorySignals?.page(location.href)&&typeof setInterval==='function'?setInterval(()=>{const pending=chatgptHistoryPending;if(!pending)return;const consent=runtime.bodySource(streamingEnabled,location.href);if(disposed||pending.expires<Date.now()||consent.body_consent!==true||consent.body_source_epoch!==pending.payload.body_source_epoch||chatgptHistoryTuple(chatgptHistoryOwner||{})!==chatgptHistoryTuple(pending.payload)){chatgptHistoryPending=null;return;}const pair=chatgptHistorySignals.projectDOMPair(document,location.href);if(pair?.user_message_id===pending.payload.native_user_message_id&&pair.chatgpt_current_message_id===pending.payload.native_message_id)forwardChatGptHistory({detail:pending.payload});},200):null;
   const chatgptHistoryLeaseTimer=chatgptHistorySignals?.page(location.href)&&typeof setInterval==='function'?setInterval(()=>{if(!disposed&&runtime.bodySource(streamingEnabled,location.href).body_consent===true&&chatgptHistorySignals.projectDOMPair(document,location.href))emitSnapshot(true);},30000):null;
+  // The conversation's origin label, as the page's own record states it (chatgpt-origin-main.js): 'tpp' a Work-tab conversation
+  // (ChatGPT Work in the cloud), '' a Chat-tab one. It is a label of the conversation, not its content, so it is stated whatever
+  // the two switches say, as the development build states it. Kept for the conversation it was read for (this document's latest
+  // read of each) and stated on that conversation's row while the page shows it; a page view that has read no record of its
+  // conversation states none.
+  const chatgptOrigins=new Map();
+  function chatgptOriginFor(cid){const origin=cid&&chatgptHistorySignals?.page(location.href)?.cid===cid?chatgptOrigins.get(cid):undefined;
+    return typeof origin==='string'?{chatgpt_conversation_origin:origin}:{};}
+  function noteChatGptOrigin(event){try{
+    if(disposed||!chatgptHistorySignals)return;const d=event?.detail||{},cid=chatgptHistorySignals.page(location.href)?.cid||'';
+    if(d.provider!=='chatgpt'||!cid||d.conversation_id!==cid||typeof d.conversation_origin!=='string'||!/^[a-z_]{0,32}$/.test(d.conversation_origin))return;
+    const changed=chatgptOrigins.get(cid)!==d.conversation_origin;
+    chatgptOrigins.delete(cid);chatgptOrigins.set(cid,d.conversation_origin);
+    while(chatgptOrigins.size>32)chatgptOrigins.delete(chatgptOrigins.keys().next().value);
+    if(changed)scheduleSnapshot(true);
+  }catch(_){}}
+  window.addEventListener('chat-watch-chatgpt-origin',noteChatGptOrigin);
+  // The page can read its record before this script loads (it runs at document idle): the page script states again what it read.
+  function requestChatGptOrigin(){try{if(!disposed&&chatgptHistorySignals?.page(location.href))window.dispatchEvent(new CustomEvent('chat-watch-chatgpt-origin-sync'));}catch(_){}}
 
   const grokHistorySignals=globalThis.__orchestraGrokHistorySignals;
   let grokHistoryOwner=null,grokHistoryPending=null,grokHistoryQueue=Promise.resolve();
@@ -270,8 +292,39 @@
     return Array.from(document.querySelectorAll(selector)).filter(isVisible);
   }
 
+  // ChatGPT's own Stop control, shown from the send until the reply ends (2026-11-09: aria-label "Stop"; earlier "Stop streaming"),
+  // as the private build reads it (content-chatgpt.js chatgptStopShown): a visible button in the thread's composer
+  // (form[data-chatgpt-composer]) stating data-testid stop-button or one of those labels, never one inside an exchange (a reply's own
+  // action bar, such as a playing Read aloud) or a dialog (the floating chat); a page with no composer form reads any such button
+  // outside those.
+  const CHATGPT_STOP_LABEL = /^stop(?: (?:generating|streaming|response|answering))?$/i;
+  function chatGptComposers() {
+    return Array.from(document.querySelectorAll('[data-chatgpt-composer]')).filter((composer) => !composer.closest('[role="dialog"], dialog'));
+  }
+  function chatGptStopControl(button, composers = chatGptComposers()) {
+    if (!button || !isVisible(button) || button.closest('[role="dialog"], dialog') || button.closest('[data-turn-key]')) return false;
+    if (composers.length && !composers.some((composer) => composer.contains(button))) return false;
+    const label = String(button.getAttribute('aria-label') || button.textContent || button.getAttribute('title')
+      || button.getAttribute('data-testid') || '').replace(/\s+/g, ' ').trim();
+    return button.getAttribute('data-testid') === 'stop-button' || CHATGPT_STOP_LABEL.test(label);
+  }
+  function chatGptStopShown() {
+    const composers = chatGptComposers();
+    return (composers.length ? composers.flatMap((composer) => Array.from(composer.querySelectorAll('button')))
+      : Array.from(document.querySelectorAll('button'))).some((button) => chatGptStopControl(button, composers));
+  }
+  // The latest exchange of the 2026-11-09 thread (chatgpt-history-signals.js projectDOMTurn), or null on any other page.
+  function chatGptStatedTurn() {
+    if (provider?.id !== 'chatgpt') return null;
+    const turn = chatgptHistorySignals?.projectDOMTurn?.(document);
+    return turn && turn.stated ? turn : null;
+  }
+
   function detectGenerating() {
     if (visibleElements('[aria-busy="true"], [role="progressbar"], progress').length) return true;
+    // ChatGPT: its Stop control, or the 2026-11-09 thread's latest exchange stating in_progress (the reply in flight, even at a
+    // moment the page shows no Stop).
+    if (provider?.id === 'chatgpt' && (chatGptStatedTurn()?.state === 'in_progress' || chatGptStopShown())) return true;
     return visibleElements('button').some((button) => STOP_LABEL.test(accessibleLabel(button)));
   }
 
@@ -462,6 +515,12 @@
       Number.isInteger(lastCompletedTurn) &&
       Number.isInteger(turnAnchors.completedTurn) &&
       turnAnchors.completedTurn > lastCompletedTurn;
+    // The 2026-11-09 thread states its own finish (the private build's DOM finish, content-chatgpt.js): its latest exchange complete
+    // with its reply part, nothing in it busy and no Stop shown. A reply that stops running without it (the send shows the new
+    // exchange complete with the user's part only) is no finish. Other pages keep the rule below unchanged.
+    const statedTurn = generating ? null : chatGptStatedTurn();
+    const threadFinished = !statedTurn
+      || (statedTurn.state === 'complete' && statedTurn.assistant > 0 && !statedTurn.busy && !chatGptStopShown());
     const effort = metadataEnabled && conversationId && provider
       ? provider.id === 'chatgpt'
         ? runtime.chatGptComposerEffort(document, location.href, isVisible)
@@ -482,7 +541,10 @@
       url: location.href,
       gemini_response_id:provider?.id==='gemini'?nativeGeminiQueryId():'',
       ...(provider?.id==='chatgpt'?chatgptHistorySignals?.projectDOMPair(document,location.href)||{user_message_id:nativeChatGptHumanId()}:{}),
+      ...(provider?.id==='chatgpt'?chatgptOriginFor(conversationId):{}),
       ...(provider?.id==='gemini'?geminiHistorySignals?.projectDOMCompletion(document,location.href)||{}:{}),
+      // Gemini's conversation title is the tab's own title: page text, so only while Live reply streaming is on.
+      ...(provider?.id==='gemini'&&streamingEnabled?{title:String(document.title||'')}:{}),
       ...runtime.bodySource(streamingEnabled, location.href), ...runtime.metadataSource(metadataEnabled,location.href),
       provider: supported ? provider.id : '',
       conversation_id: conversationId,
@@ -491,6 +553,7 @@
       completion_signal:
         !cancelPending &&
         !failure &&
+        threadFinished &&
         (
           (lastGenerating && !generating) ||
           completionAdvanced
@@ -516,6 +579,16 @@
     return Boolean(provider && provider.id === 'claude' && runtime.claudeWebSurfaceFromUrl(location.href));
   }
 
+  // A claude.ai/chat page bound to its Cowork session (cowork-chat-main.js, through claude-web-relay.js, which holds the binding)
+  // is that session's page: its DOM states nothing, not even while it loads, so its row stays the Cowork row and only the
+  // session's own events move it. Each change seen here sends the relay's keep-alive instead (an empty batch with the binding that
+  // states the page's current Live reply streaming switch), as the development build does.
+  function boundClaudeChat() {
+    return Boolean(provider && provider.id === 'claude' && typeof globalThis.__orchestraClaudeBoundChat === 'function'
+      && globalThis.__orchestraClaudeBoundChat(location.href) === true);
+  }
+  let lastBoundSignature = '';
+
   function emitSnapshot(force) {
     if (disposed) return;
     geminiUsageHeartbeat?.sync();
@@ -526,6 +599,17 @@
       submissionArmed = false;
       return;
     }
+    if (boundClaudeChat()) {
+      const boundSignature = JSON.stringify(collectSnapshot());
+      if (force || boundSignature !== lastBoundSignature) globalThis.__orchestraClaudeBoundChatKeepAlive?.(location.href);
+      lastBoundSignature = boundSignature;
+      lastSignature = '';
+      lastGenerating = false;
+      cancelPending = false;
+      submissionArmed = false;
+      return;
+    }
+    lastBoundSignature = '';
     const snapshot = collectSnapshot();
     const signature = JSON.stringify(snapshot);
     const completed = snapshot.completion_signal || snapshot.cancel_signal || snapshot.failure_signal;
@@ -554,7 +638,7 @@
     if (!button) return;
     if (SEND_LABEL.test(accessibleLabel(button))) submissionArmed = true;
     if (!lastGenerating) return;
-    if (STOP_LABEL.test(accessibleLabel(button))) {
+    if (STOP_LABEL.test(accessibleLabel(button)) || (provider?.id === 'chatgpt' && chatGptStopControl(button))) {
       cancelPending = true;
       if (provider?.id === 'gemini' && event.isTrusted) geminiDOMBody?.stop();
     }
@@ -590,6 +674,7 @@
     if(geminiHistoryHydrationTimer!=null)clearInterval(geminiHistoryHydrationTimer);
     retireGeminiHistory();
     window.removeEventListener('chat-watch-chatgpt-history',forwardChatGptHistory);
+    window.removeEventListener('chat-watch-chatgpt-origin',noteChatGptOrigin);chatgptOrigins.clear();
     window.removeEventListener('chat-watch-grok-history',forwardGrokHistory);
     if(grokHistoryLeaseTimer!=null)clearInterval(grokHistoryLeaseTimer);if(grokHistoryHydrationTimer!=null)clearInterval(grokHistoryHydrationTimer);grokHistoryPending=null;
     if(chatgptHistoryHydrationTimer!=null&&typeof clearInterval==='function')clearInterval(chatgptHistoryHydrationTimer);
@@ -610,6 +695,14 @@
     if (globalThis.__orchestraChatWatchDispose === dispose) {
       delete globalThis.__orchestraChatWatchDispose;
     }
+    if (globalThis.__orchestraChatWatchRefresh === refreshSnapshot) {
+      delete globalThis.__orchestraChatWatchRefresh;
+    }
+  }
+
+  // The claude.ai relay asks for a fresh snapshot when the page becomes bound to a Cowork session or its binding is withdrawn.
+  function refreshSnapshot() {
+    if (!disposed) scheduleSnapshot(true);
   }
 
   function handleNavigation() {
@@ -655,6 +748,7 @@
   }
 
   globalThis.__orchestraChatWatchDispose = dispose;
+  globalThis.__orchestraChatWatchRefresh = refreshSnapshot;
   chrome.runtime.onMessage.addListener(handleRuntimeMessage);
   chrome.storage.onChanged.addListener(handleStorageChange);
   document.addEventListener('click', handleClick, true);
@@ -675,6 +769,7 @@
     // The default is OFF; a newer notification, if any, still owns the setting.
     scheduleSnapshot(true);
   }
+  requestChatGptOrigin();
 
   observer = new MutationObserver(() => {
     void hydrateGeminiHistory();
@@ -687,6 +782,9 @@
     attributeFilter: ['aria-busy', 'aria-label', 'aria-live', 'disabled', 'data-state',
       'data-chatgpt-composer', 'data-codex-intelligence-trigger', 'data-composer-navigation-target',
       'data-selected-reasoning-effort', 'data-cds', 'data-testid', 'contenteditable',
-      'checked', 'role', 'class', 'style', 'hidden'],
+      'checked', 'role', 'class', 'style', 'hidden',
+      // The 2026-11-09 ChatGPT thread's turn state, roles and message ids (a state flip alone is an attribute change).
+      'data-talvt-turn-state', 'data-conversation-role', 'data-turn-key', 'data-dil-message-id',
+      'data-chatgpt-selection-message-id', 'data-chatgpt-search-message-ids'],
   });
 })();
