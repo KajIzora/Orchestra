@@ -29,6 +29,8 @@ const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 
 require('./lib/env').loadDotEnv();
+const { configureLite, registerLiteRoutes, supportedRun } = require('./lib/lite_mode');
+const IS_LITE = configureLite();
 // A public copy keeps opening the board an earlier ./start.sh kept in ~/.orchestra/dev, and does not start a second
 // server on a board another server is already running: it stops and says where that one is (lib/data_dir.js; both off
 // in the maintainer's copy). Right after .env, so the rule takes effect wherever an ORCHESTRA_DATA_DIR from .env would,
@@ -68,6 +70,7 @@ const { assertReservedDevLaunch } = fs.existsSync(DEV_INSTANCE_LIFECYCLE_PATH)
   : { assertReservedDevLaunch: () => true };
 const { projectId, taskId } = require('./lib/ids');
 const {
+  batchChildren,
   isBatchTask,
   normalizeBatchMembership,
   projectWithBatchState,
@@ -700,6 +703,8 @@ const terminalTailAdapter = createTerminalTailAdapter({
   // Match a picker-linked process watch (keyed on the child's tty) to the extension's output
   // (tagged with the terminal's shell pid) by resolving that pid → its controlling tty.
   resolveTty: (pid) => resolveTtyForPid(pid),
+  ...(IS_LITE ? { readTerminalText: (_tty, pid) =>
+    require('./lib/terminal_session_log').readTerminalLog(pid, { dir: liteTerminalLogDir() }) } : {}),
 });
 liveFeedTailAdapters.push(terminalTailAdapter);
 const geminiHookStore = createGeminiHookStore({ token: resolveHookToken('GEMINI_HOOK_TOKEN', 'gemini'),
@@ -1256,13 +1261,35 @@ function watchTrackingLocationLabel(tracking, workspaceRoots = []) {
   return leaf;
 }
 
+function clearTaskStuck(task) {
+  task.stuck = false;
+  task.blocking_task_id = null;
+  delete task.stuck_until;
+}
+
+function expireTaskStuckTimer(task, now) {
+  if (!task.stuck || !Number.isSafeInteger(task.stuck_until) || task.stuck_until > now) return false;
+  clearTaskStuck(task);
+  return true;
+}
+
+function expireStuckTimers() {
+  const now = Date.now();
+  let changed = false;
+  for (const project of storage.getState().projects) {
+    for (const task of project.tasks) {
+      if (expireTaskStuckTimer(task, now)) changed = true;
+    }
+  }
+  if (changed) storage.save();
+}
+
 // A blocking task was completed/deleted: release every task that was "stuck" on it.
 function clearBlockersReferencing(project, taskId) {
   if (!project || !taskId || !Array.isArray(project.tasks)) return;
   for (const t of project.tasks) {
     if (t && t.blocking_task_id === taskId) {
-      t.blocking_task_id = null;
-      t.stuck = false;
+      clearTaskStuck(t);
     }
   }
 }
@@ -1675,6 +1702,12 @@ function normalizeTaskShape(task, { replayDesktopCowork = false, replayChatGptWo
   if (task.paused_watch_tracking === undefined) task.paused_watch_tracking = null;
   if (task.is_task_backlog === undefined) task.is_task_backlog = false;
   task.is_task_backlog = !!task.is_task_backlog;
+  // `review` was this flag's name for one day (2026-11-12); carry it over.
+  task.deep = task.deep === true || task.review === true;
+  delete task.review;
+  // Waiting set over a finished chat: the chat binding is kept (completed_watch_tracking) so the
+  // next message to that chat re-arms working → done. See taskOnHold in public/task_interactions.js.
+  task.on_hold_since = typeof task.on_hold_since === 'string' ? task.on_hold_since : null;
   if (task.is_batch === undefined) task.is_batch = false;
   task.is_batch = task.is_batch === true;
   if (task.batch_parent_id === undefined) task.batch_parent_id = null;
@@ -1805,20 +1838,29 @@ function captureGrokLinkTarget(project, task) {
 // `data.json`, by the same store every other durable fact uses. One whitelist; summaries
 // default OFF until a supported installed tool is selected. Served and written by
 // GET/PUT /api/settings.
+const AUTO_TODO_SETTING_KEYS = ['auto_todo_on_watch', 'auto_todo_on_prompt', 'auto_todo_manual', 'auto_todo_clear_completed'];
 const APP_SETTING_KEYS = new Set([
   // Claude in Chrome: copy the side panel's text (your prompt, Claude's status line, the finish)
   // into the live feed. Privacy opt-in, default off. See the cicPanelTextOptinOn comment.
   'cic_panel_text_optin',
   'desktop_cloud_text_optin',
+  // Show each new local Claude Code watch's prompt and Bash details on its live card. Default off; a
+  // watch can still be turned on or off from its card (PUT .../claude-ordinary-content).
+  'claude_ordinary_content_optin',
   'auto_context_tool',
   'auto_context_model',
   // Three requests to a vendor's server, each off by default under Kaj's opt-in rule (2026-11-29, the third box 2026-11-30):
   // the ChatGPT Work-cloud sub-agent status fetch, Claude Desktop Cowork background reads and Orchestra's reading of the
   // Claude usage limits. Readers ask lib/vendor_request_optins.js at each use.
   ...Object.keys(VENDOR_REQUEST_OPTINS),
+  // Auto TODO: the first line when you start watching, a new line for each prompt you send and the
+  // right-click/Ctrl+. command (all on unless turned off), and clearing completed lines when a TODO
+  // is added (opt-in).
+  ...AUTO_TODO_SETTING_KEYS,
 ]);
 // The settings PUT /api/settings takes as booleans only.
-const BOOLEAN_APP_SETTING_KEYS = new Set(['cic_panel_text_optin', 'desktop_cloud_text_optin', ...Object.keys(VENDOR_REQUEST_OPTINS)]);
+const BOOLEAN_APP_SETTING_KEYS = new Set(['cic_panel_text_optin', 'desktop_cloud_text_optin', 'claude_ordinary_content_optin', ...Object.keys(VENDOR_REQUEST_OPTINS),
+  ...AUTO_TODO_SETTING_KEYS]);
 
 /** The live `global_settings` object, created on first use. Never throws for a missing key. */
 function appSettingsStore() {
@@ -1840,8 +1882,13 @@ function appSettingsView() {
   if (tool) model = currentSummaryModel(tool, model);
   return { cic_panel_text_optin: stored.cic_panel_text_optin === true,
     desktop_cloud_text_optin: stored.desktop_cloud_text_optin === true,
+    claude_ordinary_content_optin: stored.claude_ordinary_content_optin === true,
     auto_context_tool: tool,
     auto_context_model: tool ? model : '',
+    auto_todo_on_watch: stored.auto_todo_on_watch !== false,
+    auto_todo_on_prompt: stored.auto_todo_on_prompt !== false,
+    auto_todo_manual: stored.auto_todo_manual !== false,
+    auto_todo_clear_completed: stored.auto_todo_clear_completed === true,
     // The stored choice; `forced` (GET/PUT /api/settings) says when the environment forces one on regardless.
     ...Object.fromEntries(Object.keys(VENDOR_REQUEST_OPTINS).map(key => [key, stored[key] === true])) };
 }
@@ -2960,8 +3007,34 @@ function buildApp(port = DEFAULT_PORT, options = {}) {
     getBackend: selectedAutoContextBackend,
     runBackend: autoContextRunner,
     onCall: autoContextOnCall,
+    isOnWatchEnabled: () => appSettingsView().auto_todo_on_watch,
+    isOnPromptEnabled: () => appSettingsView().auto_todo_on_prompt,
+    isManualEnabled: () => appSettingsView().auto_todo_manual,
+    isClearCompletedEnabled: () => appSettingsView().auto_todo_clear_completed,
     ...(options.autoTodoTimers || {}),
   });
+  // A Claude Code or Codex prompt you just sent becomes a new TODO line on every local task bound to
+  // that session. Task notifications, interrupt markers and redacted bodies are not prompts. Called
+  // after the hook's re-arm, so the TODO belongs to the watch this prompt just started. Antigravity's
+  // hooks carry no prompt text (PreInvocation also starts wakes), so it has no on-prompt TODO.
+  const autoTodoForHookPrompt = (provider, body, snapshot) => {
+    const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+    if (!prompt || body.remote_host || /^\[redacted:\d+\]$/.test(prompt)
+      || (snapshot?.root_prompt_origin && snapshot.root_prompt_origin !== 'human')
+      || require('./lib/done_detection').classifyPrompt(prompt, new Map()).kind === 'task_resume'
+      || require('./lib/request_interrupted_preview').isUserRequestInterruptedPreview(prompt)) return;
+    const { codexWatchMatchesSnapshot } = require('./lib/codex_hook_completion');
+    const sessionId = normalizeSessionId(snapshot?.session_id || body.session_id);
+    const transcript = String(snapshot?.transcript_path || body.transcript_path || '');
+    for (const project of storage.getState().projects || []) for (const task of project.tasks || []) {
+      const wt = task.watch_tracking || task.paused_watch_tracking || task.completed_watch_tracking;
+      if (!wt || wt.kind !== 'ide_agent' || wt.provider !== provider || wt.host || wt.remote_host
+        || (wt.source && wt.source !== 'local')) continue;
+      const matches = provider === 'codex' ? codexWatchMatchesSnapshot(wt, snapshot || body)
+        : (transcript && wt.transcript_path === transcript) || (sessionId && normalizeSessionId(wt.session_id) === sessionId);
+      if (matches) autoTodo.onPrompt(task, prompt);
+    }
+  };
   // A server restart cannot resume an in-flight timer. Remove only that transient marker.
   let recoveredPending = false;
   const loadedProjects = storage.isLoaded() ? storage.getState().projects || [] : [];
@@ -3380,6 +3453,21 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
       cloudCowork: replayDesktopCowork ? claudeCloudCoworkTracker : desktopCoworkTracker })
   );
   app.use(express.json({ limit: '1mb' }));
+  if (IS_LITE) {
+    registerLiteRoutes(app, { port, storage, sourceDir: __dirname, normalizeState: normalizeStateShape });
+    require('./lib/lite_tray').registerLiteTrayRoutes(app, {
+      sourceDir: __dirname,
+      getProjects: () => storage.getState().projects.map(projectAsyncAttention),
+      runFocus: ({ project, task, useTaskFocus }) => runLiteFocus(project, useTaskFocus ? task : null),
+      // The board's own live-feed route, as the Mac menu bar asks it (electron/main.cjs).
+      fetchFeed: async (projectId, ids) => {
+        const response = await fetch(`http://127.0.0.1:${port}/api/projects/${encodeURIComponent(projectId)}/live-feed?tasks=${
+          encodeURIComponent(ids.join(','))}`, { signal: AbortSignal.timeout(2500) });
+        if (!response.ok) throw new Error(`live feed ${response.status}`);
+        return response.json();
+      },
+    });
+  }
   // claude.ai/code pages are not tracked (archived 2026-11-18): every Chat Watch report that names one is refused
   // with one plain reason, after the token check, before any browser store reads it. The two Code-only routes
   // (code-events, code-usage) refuse every report. /chat and /cowork pages, chatgpt.com and Gemini are untouched.
@@ -3433,9 +3521,17 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
     res.json({ ok: true });
   });
 
+  // A done agent still running background work sorts at the head of "working" (Auto sort, menu
+  // bar). Served only for done tasks, and only when non-zero, so other payloads are unchanged.
+  const withBackgroundRunning = (task) => {
+    if (!task?.watch_finished || task.watch_finished.needs_input) return task;
+    const running = liveFeedService.runningBackgroundTasks(task).filter(job => job.confirmed_running === true).length;
+    return running > 0 ? { ...task, background_running: running } : task;
+  };
   app.get('/api/state', (req, res) => {
     refreshDesktopCoworkTasks();
     normalizeStateShape({ replayDesktopCowork, replayChatGptWorkLocal });
+    expireStuckTimers();
     refreshCoworkHookTasks();
     const current = storage.getState();let nativeHistoryTitleChanged=refreshCodexNativeTitles(current)>0;
     nativeHistoryTitleChanged = claudeNativeTitles.refresh(current) > 0 || nativeHistoryTitleChanged;
@@ -3451,13 +3547,15 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
     if(nativeHistoryTitleChanged)storage.save();
     res.json({ ...current, auto_context_enabled: autoContextEnabled(),
       auto_todo_available: !!selectedAutoContextBackend(),
+      auto_todo_manual: appSettingsView().auto_todo_manual,
       agy_cli_account_metadata_enabled: agyCliAccountMetadataEnabled(),
       // The agy child tail's own switch (ORCHESTRA_LIVEFEED_AGY_CHILD_TAIL; qualification witnesses).
       agy_child_tail_enabled: agyChildLiveTail.enabled() === true,
       ...(recoveryNotice.current() ? { recovery_notice: recoveryNotice.current() } : {}),
-      projects: (current.projects || []).map(projectAsyncAttention).map(projectWithBatchState).map(project => !replayDesktopCowork ? project : ({...project,
-        tasks:(project.tasks || []).map(task => require('./lib/claude_cloud_cowork_location').overlayCloudCoworkLocation(task,
-          own => liveFeedService.cloudCoworkLocationForTask(own, {owner:cloudCoworkQueryMetadata.owner})))})) });
+      projects: (current.projects || []).map(projectAsyncAttention).map(projectWithBatchState).map(project => ({...project,
+        tasks:(project.tasks || []).map(task => withBackgroundRunning(!replayDesktopCowork ? task
+          : require('./lib/claude_cloud_cowork_location').overlayCloudCoworkLocation(task,
+            own => liveFeedService.cloudCoworkLocationForTask(own, {owner:cloudCoworkQueryMetadata.owner}))))})) });
   });
 
   const cicPanelTextEnvOptin = String(process.env.ORCHESTRA_CIC_PANEL_TEXT || '') === '1';
@@ -3711,6 +3809,9 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
               && (run.gate_kind === 'permission' || run.gate_kind === 'question'));
         });
       }
+      // Lite (ORCHESTRA_LITE=1, lib/lite_mode.js) lists only the surfaces it onboards. Read from the
+      // environment here: a test evaluates this route body on its own.
+      if (process.env.ORCHESTRA_LITE === '1') runs = runs.filter(run => supportedRun(run.provider || provider, run));
       res.json({ runs });
     } catch (err) {
       console.error('[server] /api/projects/:id/ide-agent-runs:', err);
@@ -3918,6 +4019,8 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
         result.snapshot
       );
     }
+    // After the re-arm, so the TODO belongs to the watch this prompt just started.
+    if (eventName === 'UserPromptSubmit' && !isCodexAsyncChildBody(body)) autoTodoForHookPrompt('codex', body, result.snapshot);
     const completed = applyCodexHookCompletion(
       () => storage.getState(),
       (task) => {
@@ -4237,6 +4340,8 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
         body
       );
     }
+    // After the re-arm, so the TODO belongs to the watch this prompt just started.
+    if (eventName === 'UserPromptSubmit') autoTodoForHookPrompt('claude', body, result.snapshot);
     const completed = applyClaudeHookCompletion(
       () => storage.getState(),
       (task) => {
@@ -5054,8 +5159,10 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
         // Preserve omission for existing links, and do not apply this to Work, Desktop or CLI.
         if (provider === 'codex' && tracking.surface === 'plugin'
           && typeof body.stream_optin === 'boolean') tracking.stream_optin = body.stream_optin;
+        // A link that does not state its own choice takes the Settings default.
         if (require('./lib/claude_ordinary_content').isWatch(tracking))
-          tracking.ordinary_content_optin = body.ordinary_content_optin === true;
+          tracking.ordinary_content_optin = typeof body.ordinary_content_optin === 'boolean'
+            ? body.ordinary_content_optin : appSettingsView().claude_ordinary_content_optin;
         if (chatGptServerLink) Object.assign(tracking, chatGptServerLinkFields(chatGptServerLink.snapshot));
         // ChatGPT Work (Megalist C18): a local, surface-less Codex link whose rollout was written by
         // the ChatGPT app's Work tab gets a hidden stamp — its originator — read once from the file's
@@ -5169,6 +5276,9 @@ const browserCoworkBodyCapture=require('./lib/browser_cowork_permission_body_cap
       return res.status(409).json({ error: 'Task binding changed during native process lookup' });
     }
     autoContext.cancel(task, true);
+    // Tracking a new agent puts the task back to work: drop its deep flag and any hold.
+    if (!task.watch_finished?.needs_input) task.deep = false;
+    task.on_hold_since = null;
     applyTaskStatusChange(task, 'waiting');
     revokeContextWatch(task.watch_tracking || task.paused_watch_tracking || task.completed_watch_tracking,task);
     task.watch_tracking = tracking;
@@ -6477,6 +6587,7 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     pendingWatchLinkOwners.delete(task);
     autoContext.cancel(task, true);
     revokeContextWatch(task.watch_tracking || task.paused_watch_tracking || task.completed_watch_tracking,task);
+    task.on_hold_since = null;
     task.watch_tracking = null;
     task.cursor_tracking = null;
     // Provider / chat title / location stay on the task so the meta line survives an unlink.
@@ -6551,6 +6662,9 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
 
   // Right-click Auto TODO: generate one phrase for a `[ ]` line. The text is not written here;
   // the client applies it to its open editor with a fresh line check, or through /apply below.
+  // A conflict with the task's current state or settings (superseded: the agent kept working during the call), not a
+  // tool failure.
+  const AUTO_TODO_CONFLICTS = ['unavailable', 'unlinked', 'no-evidence', 'watch-changed', 'superseded', 'task-missing', 'busy', 'off'];
   app.post('/api/projects/:id/tasks/:taskId/auto-todo', async (req, res) => {
     const project = findProject(req.params.id);
     const task = project && findTask(project, req.params.taskId);
@@ -6560,12 +6674,30 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     }
     const result = await autoTodo.manual(task);
     if (!result.ok) {
-      // A conflict with the task's current state (superseded: the agent kept working during the call), not a tool failure.
-      const conflict = ['unavailable', 'unlinked', 'no-evidence', 'watch-changed', 'superseded', 'task-missing', 'busy']
-        .includes(result.status);
+      const conflict = AUTO_TODO_CONFLICTS.includes(result.status);
       return res.status(conflict ? 409 : 502).json(result);
     }
     res.json({ ok: true, phrase: result.phrase, line: `[ ] ${result.phrase}`, binding_hash: result.binding_hash });
+  });
+
+  // Ctrl+. on a selected task: a TODO under the first unchecked one, which it ticks.
+  app.post('/api/projects/:id/tasks/:taskId/auto-todo/append', async (req, res) => {
+    const project = findProject(req.params.id);
+    const task = project && findTask(project, req.params.taskId);
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+    const result = await autoTodo.append(task);
+    if (!result.ok) return res.status(AUTO_TODO_CONFLICTS.includes(result.status) ? 409 : 502).json(result);
+    res.json({ ...result, text: task.text });
+  });
+
+  // The app reports an open text box so a TODO from a sent prompt waits instead of being
+  // overwritten when the draft is saved.
+  app.post('/api/projects/:id/tasks/:taskId/auto-todo/editing', (req, res) => {
+    const project = findProject(req.params.id);
+    const task = project && findTask(project, req.params.taskId);
+    if (!task) return res.status(404).json({ error: 'Task not found' });
+    if (typeof req.body?.editing !== 'boolean') return res.status(400).json({ error: 'editing must be a boolean' });
+    res.json({ ok: true, ...autoTodo.setEditing(task, req.body.editing) });
   });
 
   // Saved-text compare-and-swap for a generated line: the stored text must still be exactly what
@@ -6595,12 +6727,9 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
 
   app.post('/api/projects', (req, res) => {
     const body = req.body || {};
-    const { name, color, task_summary, is_backlog, auto_todo } = body;
+    const { name, color, task_summary, is_backlog } = body;
     if (!name || typeof name !== 'string' || !name.trim()) {
       return res.status(400).json({ error: 'name is required' });
-    }
-    if (auto_todo !== undefined && typeof auto_todo !== 'boolean') {
-      return res.status(400).json({ error: 'auto_todo must be a boolean' });
     }
     let launchCommands;
     let workspace;
@@ -6628,8 +6757,6 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
       task_summary: typeof task_summary === 'string' ? task_summary : '',
       cursor_workspaces: cursorWorkspaces,
       is_backlog: !!is_backlog,
-      // The automatic first TODO on a watch link. A project without the field counts as on.
-      auto_todo: auto_todo !== false,
       color: VALID_COLORS.has(color) ? color : 'teal',
       order: state.projects.length,
       created_at: nowIso(),
@@ -6644,7 +6771,7 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     const project = findProject(req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found' });
     const body = req.body || {};
-    const { name, color, task_summary, is_backlog, auto_todo } = body;
+    const { name, color, task_summary, is_backlog } = body;
     // Validate the whole compound edit and stage it before touching the project.
     // A refusal here must leave the stored project exactly as it was: the handler
     // mutates the live state object, so an early write survives a later unrelated
@@ -6686,10 +6813,6 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     if (is_backlog !== undefined) {
       staged.is_backlog = !!is_backlog;
     }
-    if (auto_todo !== undefined) {
-      if (typeof auto_todo !== 'boolean') return res.status(400).json({ error: 'auto_todo must be a boolean' });
-      staged.auto_todo = auto_todo;
-    }
     try {
       const nextWorkspaces = parseCursorWorkspaces(body);
       if (nextWorkspaces !== undefined) {
@@ -6708,7 +6831,6 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     if (staged.color !== undefined) project.color = staged.color;
     if (staged.task_summary !== undefined) project.task_summary = staged.task_summary;
     if (staged.is_backlog !== undefined) project.is_backlog = staged.is_backlog;
-    if (staged.auto_todo !== undefined) project.auto_todo = staged.auto_todo;
     if (staged.cursor_workspaces !== undefined) project.cursor_workspaces = staged.cursor_workspaces;
     storage.save();
     res.json(project);
@@ -7047,11 +7169,14 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     if (!project) return res.status(404).json({ error: 'Project not found' });
     const task = findTask(project, req.params.taskId);
     if (!task) return res.status(404).json({ error: 'Task not found' });
+    const now = Date.now();
+    if (expireTaskStuckTimer(task, now)) storage.save();
     const {
       text,
       status,
       is_agent,
       is_task_backlog,
+      deep,
       manual_title,
       title_provider,
       provider_kind,
@@ -7062,12 +7187,22 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
       auto_context_off,
       prompt_token,
       stuck,
+      stuck_until,
       blocking_task_id,
       clear_title,
       done_override,
     } = req.body || {};
     // Validate the whole edit before touching shared task state. In particular,
     // marking done releases dependent tasks and cannot precede a later refusal.
+    if (stuck_until !== undefined && stuck_until !== null) {
+      if (!Number.isSafeInteger(stuck_until) || stuck_until <= now || stuck_until > 8_640_000_000_000_000) {
+        return res.status(400).json({ error: 'Choose a future date and time' });
+      }
+      const willBeStuck = blocking_task_id || (stuck === undefined ? task.stuck : stuck);
+      if (!willBeStuck) {
+        return res.status(409).json({ error: 'Task is no longer stuck' });
+      }
+    }
     let promptText;
     if (prompt_token !== undefined) {
       if (text !== undefined) {
@@ -7131,7 +7266,17 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
       // (the row keeps its checkbox/pills/header). Blank rows already exist via allow_blank.
       task.text = typeof text === 'string' ? text.trim() : '';
     }
-    if (status !== undefined) {
+    if (status === 'waiting' && task.status === 'todo' && !task.watch_tracking && !task.is_batch
+      && task.completed_watch_tracking && !task.watch_finished?.needs_input) {
+      // Waiting on a finished chat holds it instead of unlinking it: the done badge goes (as
+      // Dismiss does) and the next message to the chat re-arms it through the usual resume path.
+      if (task.watch_finished) autoContext.onAcknowledge(task);
+      task.watch_finished = null;
+      task.paused_watch_tracking = null;
+      if (task.completed_watch_tracking.clear_cancelled) task.completed_watch_tracking.clear_cancelled = false;
+      task.on_hold_since = task.on_hold_since || nowIso();
+    } else if (status !== undefined) {
+      task.on_hold_since = null;
       applyTaskStatusChange(task, status);
       if (status === 'done') clearBlockersReferencing(project, task.id);
     }
@@ -7146,6 +7291,7 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     if (is_task_backlog !== undefined) {
       task.is_task_backlog = !!is_task_backlog;
     }
+    if (deep !== undefined) task.deep = deep === true;
     if (manual_title !== undefined) {
       task.manual_title = typeof manual_title === 'string' ? manual_title.trim() : '';
     }
@@ -7197,13 +7343,15 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
       if (auto_context_off) autoContext.onTaskOff(task);
     }
     if (stuck !== undefined) {
-      task.stuck = !!stuck;
-      if (!task.stuck) task.blocking_task_id = null;
+      if (stuck) task.stuck = true;
+      else clearTaskStuck(task);
     }
     if (blocking_task_id !== undefined) {
       task.blocking_task_id = blocking_task_id || null;
       if (task.blocking_task_id) task.stuck = true;
     }
+    if (stuck_until === null) delete task.stuck_until;
+    else if (stuck_until !== undefined) task.stuck_until = stuck_until;
     if (clear_title) clearTaskTitle(task);
     // agy-ide: a chat title the user changed or cleared wins over the native title refresh from now on, also
     // before the title step lands, for the binding the edit was issued against (R17-6a). The Add Header form
@@ -7285,10 +7433,44 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     res.json({ ok: true });
   });
 
+  app.post('/api/projects/:id/tasks/:taskId/move', (req, res) => {
+    const source = findProject(req.params.id);
+    const destination = findProject(req.body?.destination_project_id);
+    if (!source || !destination) return res.status(404).json({ error: 'Project not found' });
+    if (source === destination) return res.status(400).json({ error: 'Choose a different project' });
+    const task = findTask(source, req.params.taskId);
+    if (!task) return res.status(404).json({ error: 'Task not found in source project' });
+
+    const moved = [task, ...batchChildren(source, task)];
+    const ids = new Set(moved.map(row => row.id));
+    if (destination.tasks.some(row => ids.has(row.id))) {
+      return res.status(409).json({ error: 'A moved task already exists in the destination project' });
+    }
+
+    // A link prepared for the source project must finish or retry against the destination.
+    for (const row of moved) pendingWatchLinkOwners.delete(row);
+    source.tasks = source.tasks.filter(row => !ids.has(row.id));
+    destination.tasks.push(...moved);
+    for (const row of moved) clearBlockersReferencing(source, row.id);
+    const destinationIds = new Set(destination.tasks.map(row => row.id));
+    for (const row of moved) {
+      if (row.blocking_task_id && !destinationIds.has(row.blocking_task_id)) {
+        clearTaskStuck(row);
+      }
+    }
+    normalizeBatchMembership(source);
+    normalizeBatchMembership(destination);
+    renumber(source.tasks);
+    renumber(destination.tasks);
+    storage.save();
+    res.json({ ok: true });
+  });
+
   app.post('/api/projects/:id/focus', async (req, res) => {
     const project = findProject(req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found' });
     normalizeProjectShape(project);
+    if (IS_LITE) return res.json(await runLiteFocus(project));
     if (project.workspace_commands.length === 0) {
       return res.json({ ok: false, error: 'No workspace launch target set' });
     }
@@ -7302,6 +7484,7 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     const task = findTask(project, req.params.taskId);
     if (!task) return res.status(404).json({ error: 'Task not found' });
     normalizeTaskShape(task, { replayDesktopCowork, replayChatGptWorkLocal });
+    if (IS_LITE) return res.json(await runLiteFocus(project, task));
     if (task.focus_commands.length === 0) {
       return res.json({ ok: false, error: 'No task focus target set' });
     }
@@ -7314,6 +7497,7 @@ app.post('/api/browser-chats/cowork-child-permission-body',(req,res)=>{
     const project = findProject(req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found' });
     normalizeProjectShape(project);
+    if (IS_LITE) return res.json(await runLiteFocus(project));
     if (project.workspace_commands.length === 0) {
       return res.json({ ok: false, error: 'No workspace launch target set' });
     }
@@ -7434,6 +7618,19 @@ async function main({ autoContextRunBackend, onIdeAgentRunsPhase, onCodeSourceDi
     }
     throw error;
   }
+}
+
+function runLiteFocus(project, task = null) {
+  const { portableFocusCommands } = require('./lib/lite_linux');
+  const { commands, unsupported } = portableFocusCommands(project, task);
+  if (unsupported.length) return { ok: false, error: unsupported.join(' ') };
+  if (!commands.length) return { ok: false, error: 'No focus target set' };
+  return runFocusCommands(commands);
+}
+
+
+function liteTerminalLogDir() {
+  return process.env.ORCHESTRA_TERMINAL_LOG_DIR || path.join(storage.DATA_DIR, 'terminal-logs');
 }
 
 function startMainBoard(built, port, ephemeralServer, starting) {
@@ -7899,6 +8096,24 @@ function startMainBoard(built, port, ephemeralServer, starting) {
             producerLivenessKey: detail?.task_id || '', producerLivenessTaskId: detail?.task_id || '', releaseDetail: detail }) : false,
   });
   poller.start();
+  if (IS_LITE) {
+    const syncFocus = wrapNonOverlapping(async () => {
+      if (await require('./lib/lite_auto_focus').reconcileLiteAutoFocus(storage.getState())) storage.save();
+    });
+    setInterval(() => syncFocus().catch(() => {}), 3000).unref();
+    const pruneLogs = wrapNonOverlapping(() => {
+      const watched = new Set();
+      for (const project of storage.getState().projects) {
+        for (const task of project.tasks) {
+          for (const watch of [task.watch_tracking, task.paused_watch_tracking, task.completed_watch_tracking]) {
+            if (watch?.terminal_log) watched.add(watch.terminal_log);
+          }
+        }
+      }
+      return require('./lib/terminal_session_log').pruneSessionLogs(watched, { dir: liteTerminalLogDir() });
+    });
+    setInterval(() => pruneLogs().catch(() => {}), 60000).unref();
+  }
   // Orchestra's own reading of the Claude usage limits and prepaid balance (api.anthropic.com), off unless the Settings box
   // `claude_account_limits_optin` is ticked (Kaj, 2026-11-30); the collector, the prepaid source and what the board serves
   // all ask the box at every use (lib/claude_account_reading.js).
@@ -7929,6 +8144,9 @@ function startMainBoard(built, port, ephemeralServer, starting) {
   }
 
   server.once('close', () => { claudeUsageCollector.stop(); claudePrepaidSource.close(); });
+  expireStuckTimers();
+  const stuckTimerTick = setInterval(expireStuckTimers, 1000).unref();
+  server.once('close', () => clearInterval(stuckTimerTick));
   server.once('close', () => claudeNativeTitles.close());
   server.once('close', () => agyAppNativeTitles.close());
   server.once('close', () => agyCliNativeTitles.close());

@@ -126,8 +126,15 @@
 
   function buildOpenAppCommand(app, targetPath) {
     const appName = String(app || '').trim();
-    if (!appName) throw new Error('App is required');
     const target = String(targetPath || '').trim();
+    if (typeof window !== 'undefined' && window.ORCHESTRA_RUNTIME?.lite === true && window.ORCHESTRA_RUNTIME.platform === 'linux') {
+      if (target.startsWith('/')) return `xdg-open ${shellQuote(target)}`;
+      if (target.startsWith('~/')) return `xdg-open "$HOME"/${shellQuote(target.slice(2))}`;
+      if (/^https?:\/\//i.test(target)) return `xdg-open ${shellQuote(target)}`;
+      if (!target && /^(claude|claude desktop|claude-desktop)$/i.test(appName)) return 'claude-desktop';
+      throw new Error('Choose an absolute file path or provide a Linux shell launch command.');
+    }
+    if (!appName) throw new Error('App is required');
     if (/^cursor$/i.test(appName) && target) return buildCursorProjectCommand('local', target);
     const base = `open -a ${shellQuote(appName)}`;
     return target ? `${base} ${shellQuote(target)}` : base;
@@ -152,6 +159,24 @@
     return `osascript -e 'tell application "System Events" to key code ${keyCode} using control down'`;
   }
 
+  function buildDesktopWindowCommand(item) {
+    const target = {
+      window_id: String(item?.window_id || '').trim(),
+      window_session: String(item?.window_session || '').trim(),
+      app_id: String(item?.app_id || '').trim(),
+      window_title: String(item?.window_title || '').trim(),
+    };
+    if (!target.window_id || !target.window_session) throw new Error('Choose a desktop window.');
+    const prefix = typeof window !== 'undefined' ? window.ORCHESTRA_RUNTIME?.window_focus_command_prefix : '';
+    if (!prefix) throw new Error('Desktop window focus is available in Orchestra Lite on Linux.');
+    // The prefix comes from our local runtime, while every window-provided
+    // string is UTF-8 encoded as data, never interpolated into shell syntax.
+    const bytes = new TextEncoder().encode(JSON.stringify(target));
+    const encoded = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `${prefix} --target ${encoded}`;
+  }
+
   function buildObsidianCommand(vault, notePath) {
     const vaultName = String(vault || '').trim();
     const note = String(notePath || '').trim();
@@ -170,6 +195,7 @@
     if (type === 'app_file') return buildOpenAppCommand(item.app, item.target_path);
     if (type === 'obsidian_note') return buildObsidianCommand(item.vault, item.note_path);
     if (type === 'desktop') return buildOpenWindowCommand(item.desktop);
+    if (type === 'desktop_window') return buildDesktopWindowCommand(item);
     if (type === 'shell') {
       const command = String(item.command || '').trim();
       if (!command) throw new Error('Command is required');
@@ -200,6 +226,7 @@
     buildCursorFocusCommand,
     buildOpenAppCommand,
     buildOpenWindowCommand,
+    buildDesktopWindowCommand,
     buildObsidianCommand,
     buildWorkspaceItemCommand,
     buildWorkspaceItemCommands,

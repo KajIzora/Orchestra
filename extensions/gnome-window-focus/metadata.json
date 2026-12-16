@@ -1,0 +1,8 @@
+{
+  "uuid": "orchestra-window-focus@kajizora.github.io",
+  "name": "Orchestra Window Focus",
+  "description": "Let Orchestra list desktop windows and focus an explicitly selected window.",
+  "shell-version": ["46", "50"],
+  "version": 5,
+  "url": "https://github.com/KajIzora/Orchestra"
+}

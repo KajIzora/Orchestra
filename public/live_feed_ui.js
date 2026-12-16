@@ -586,6 +586,51 @@
     return withStatedAge('Session cost: ' + dollars + ' · this SDK session so far (native total_cost_usd; billing account unverified)', cost.stated_at, nowMs);
   }
 
+  /**
+   * The compact usage rows for a hover (the board's chat logo, the menu bar's row card), from the same served
+   * lifecycle.usage as the drop-down: ctx, then each stated limit by its window (`5h`, `Weekly`, `Fable weekly`), then the
+   * Claude extra usage spent. ctx reads `132k` from 100,000 tokens up, the full number below. A limit the drop-down leaves
+   * out (usagePanelModel's skip rules: a stale Desktop session reading, an expired Antigravity quota, a ChatGPT account
+   * reading without its time, a remote Claude sign-in) is left out here too. [] when nothing is stated.
+   */
+  function compactUsageRows(usage, nowMs) {
+    if (!usage || typeof usage !== 'object') return [];
+    var rows = [];
+    var used = finiteOrNull(usage.context_used_tokens);
+    var windowTokens = finiteOrNull(usage.context_window_tokens);
+    if (used != null && used > 0) {
+      rows.push({ label: 'ctx', value: used >= 100000 ? Math.round(used / 1000) + 'k' : formatTokenCount(used),
+        note: windowTokens != null && windowTokens > 0 ? Math.round((used / windowTokens) * 100) + '%' : '' });
+    }
+    var limits = Array.isArray(usage.limits) ? usage.limits : [];
+    for (var i = 0; i < limits.length; i++) {
+      var limit = limits[i];
+      var percent = limit ? finiteOrNull(limit.used_percent) : null;
+      if (!limit || typeof limit.label !== 'string' || !limit.label || percent == null) continue;
+      var resetMs = typeof limit.resets_at === 'string' ? Date.parse(limit.resets_at) : NaN;
+      if (limit.source === 'claude-desktop-function-hook-session-usage' && (limit.quota_scope !== 'native-desktop-session-reported'
+        || limit.execution_account_verified !== false || !desktopSnapshotCurrent(limit.stated_at, nowMs) || !(resetMs > nowMs))) continue;
+      if (limit.source === 'agy-cli-native-account-quota') {
+        var agyObservedMs = Date.parse(limit.observed_at), agyExpiresMs = Math.min(resetMs, agyObservedMs + 300000);
+        if (!isFinite(agyExpiresMs) || agyObservedMs > nowMs || agyExpiresMs <= nowMs) continue;
+      }
+      if (limit.source === 'chatgpt-account-usage-cache' && limit.quota_scope === 'account') {
+        var accountObserved = typeof limit.observed_at === 'string' ? Date.parse(limit.observed_at) : NaN;
+        if (!isFinite(accountObserved) || accountObserved > nowMs + 60000) continue;
+      }
+      if (limit.source === 'claude-usage-cache' && limit.quota_scope === 'current-remote-native-sign-in') continue;
+      // "Current local Claude sign-in · Weekly (Fable)" → "Weekly (Fable)" → "Fable weekly".
+      var window = limit.label.split(' · ').pop();
+      var named = /^(.+?) \((.+)\)$/.exec(window);
+      var label = window === '5-hour' ? '5h' : named ? named[2] + ' ' + (named[1] === '5-hour' ? '5h' : named[1].toLowerCase()) : window;
+      rows.push({ label: label, value: Math.round(percent) + '%',
+        note: isFinite(resetMs) && resetMs > nowMs ? 'resets ' + formatLocalTime(resetMs, nowMs, false) : '' });
+    }
+    var extra = extraUsageText(usage.extra_usage, nowMs);
+    if (extra) rows.push({ label: 'Extra', value: extra, note: '' });
+    return rows;
+  }
+
   function extraUsageText(extra, nowMs) {
     // Claude Code in the browser: the page's own organization usage reply, under the page's sign-in organization.
     var browserExtra = !!extra && extra.source === 'claude-code-browser-organization-usage';
@@ -858,6 +903,23 @@
   // A job's kind and age: the line the row's detail shows for it (its owner, on the routes that group by owner, is the group's heading).
   function backgroundMetaText(t) {
     return t.kind+(t.ageText ? ' · age '+t.ageText : '');
+  }
+  // A loop that only waits for something else (`until … pgrep`, `while … sleep`). Display-only guess: it labels the row, never the state.
+  var WAITER_RE = /^\s*(until|while)\b[\s\S]*\b(pgrep|sleep)\b/;
+  // The row's right-hand slot: a running job's age, otherwise when it was last seen (or how it ended).
+  function backgroundRowMetaText(t) {
+    return t.confirmed ? t.ageText || '' : String(t.observationText || '').replace(/^Last observed([^·]*?)(?: · .*)?$/, 'last observed$1');
+  }
+  function backgroundRowStateClass(t) {
+    return 'lf-agent-state '+(!t.confirmed ? 'lf-bg-unconfirmed' : WAITER_RE.test(t.command || '') ? 'lf-bg-idle' : 'lf-agent-state-working');
+  }
+  // A pill segment's text, with the pulsing dot while anything is running.
+  function setRunningSegment(doc, segment, text, running) {
+    var dot = !!segment.firstChild && segment.firstChild.className === 'lf-pill-running-dot';
+    if (segment.textContent === text && dot === running) return;
+    while (segment.firstChild) segment.removeChild(segment.firstChild);
+    if (running) segment.appendChild(el(doc, 'span', 'lf-pill-running-dot'));
+    segment.appendChild(doc.createTextNode(text));
   }
 
   function backgroundTitle(tasks) {
@@ -5158,13 +5220,18 @@ function hookScheduledTasks(value) {
     return card;
   }
 
+  // The description over its command, with a waiter or monitor flag and the age on the right; a pulsing dot while it runs.
   function backgroundRowEl(doc, t) {
     var row=el(doc,'div','lf-subagent-row lf-bg-row');
-    row.appendChild(el(doc,'span','lf-agent-state '+(t.confirmed ? 'lf-agent-state-working' : 'lf-bg-unconfirmed')));
+    row.appendChild(el(doc,'span',backgroundRowStateClass(t)));
     var content=el(doc,'div','lf-subagent-content');
-    content.appendChild(el(doc,'div','lf-subagent-name',t.description || 'Background work'));
-    content.appendChild(el(doc,'div','lf-bg-meta',backgroundMetaText(t)+' · '+t.observationText));
-    if(t.command) content.appendChild(el(doc,'div','lf-bg-command',t.command));
+    var head=el(doc,'div','lf-subagent-head');
+    head.appendChild(el(doc,'span','lf-subagent-name',t.description || 'Background work'));
+    if(WAITER_RE.test(t.command || '')) head.appendChild(el(doc,'span','lf-bg-flag','waiter'));
+    else if(t.kind === 'monitor') head.appendChild(el(doc,'span','lf-bg-flag','monitor'));
+    head.appendChild(el(doc,'span','lf-bg-meta',backgroundRowMetaText(t)));
+    content.appendChild(head);
+    if(t.command){var command=el(doc,'div','lf-subagent-activity lf-bg-command',t.command);command.setAttribute('title',t.command);content.appendChild(command);}
     if(t.output) content.appendChild(el(doc,'div','lf-bg-output',streamedOutputText(t.output)));
     row.appendChild(content);
     return row;
@@ -5199,6 +5266,32 @@ function hookScheduledTasks(value) {
       });
     });
     return list;
+  }
+
+  // The background work in a floating hover card (public/hover_card.js): the collapsed total over the same rows the card's
+  // list shows, built fresh from getModel() so ages and observations are current. Null (no card) when there is nothing to
+  // list or the card already lists it. Returns false where the helper is absent (tests, the menu bar), so the caller keeps
+  // its plain title instead.
+  function attachBackgroundHover(doc, anchor, getModel, hint) {
+    var hoverCard = typeof HoverCard !== 'undefined' ? HoverCard : null;
+    if (!hoverCard) return false;
+    hoverCard.attach(anchor, function () {
+      var model = getModel();
+      if (!model || model.backgroundOpen) return null;
+      var wakes = model.indicators ? model.indicators.wakes.length : 0;
+      if (!model.background.length && !wakes) return null;
+      var wrap = el(doc, 'div', 'lf-bg-hover');
+      var allRunning = !model.indicators && model.background.length && model.background.every(function (t) { return t.confirmed; });
+      wrap.appendChild(el(doc, 'div', 'lf-bg-hover-head', allRunning
+        ? model.background.length + ' background task' + (model.background.length === 1 ? '' : 's') + ' running'
+        : model.indicators ? indicatorSummaryText(model.indicators) : backgroundSummaryText(model.background, model.backgroundSourceStatus)));
+      var list = model.indicators ? indicatorListEl(doc, model.indicators) : backgroundListEl(doc, model.background);
+      list.className += ' lf-bg-hover-list';
+      wrap.appendChild(list);
+      if (hint) wrap.appendChild(el(doc, 'div', 'lf-bg-hover-foot', hint));
+      return wrap;
+    });
+    return true;
   }
 
   function usagePanelId(taskId) {
@@ -5452,7 +5545,7 @@ function hookScheduledTasks(value) {
         if(meta.children.length) meta.appendChild(el(doc,'span','lf-current-meta-sep','·'));
         var indicators=el(doc,'button','lf-subagents-btn lf-bg-btn lf-indicator-btn',indicatorSummaryText(model.indicators)+' '+(model.backgroundOpen ? '▴' : '▾'));
         indicators.setAttribute('type','button');indicators.setAttribute('aria-expanded',String(model.backgroundOpen));
-        indicators.setAttribute('title',indicatorTitle(model.indicators));
+        if(model.backgroundOpen || !attachBackgroundHover(doc,indicators,function(){return model;},''))indicators.setAttribute('title',indicatorTitle(model.indicators));
         indicators.addEventListener('click',function(e){if(e && e.stopPropagation)e.stopPropagation();if(handlers && handlers.onToggleBackground)handlers.onToggleBackground(model.taskId);});
         meta.appendChild(indicators);
       } else if (model.indicators.backgroundText) {
@@ -5468,7 +5561,7 @@ function hookScheduledTasks(value) {
       if(meta.children.length) meta.appendChild(el(doc,'span','lf-current-meta-sep','·'));
       var background=el(doc,'button','lf-subagents-btn lf-bg-btn',backgroundSummaryText(model.background,model.backgroundSourceStatus)+' '+(model.backgroundOpen ? '▴' : '▾'));
       background.setAttribute('type','button');background.setAttribute('aria-expanded',String(model.backgroundOpen));
-      background.setAttribute('title',backgroundTitle(model.background));
+      if(model.backgroundOpen || !attachBackgroundHover(doc,background,function(){return model;},''))background.setAttribute('title',backgroundTitle(model.background));
       background.addEventListener('click',function(e){if(e && e.stopPropagation)e.stopPropagation();if(handlers && handlers.onToggleBackground)handlers.onToggleBackground(model.taskId);});
       meta.appendChild(background);
     }
@@ -5977,8 +6070,8 @@ function hookScheduledTasks(value) {
         var job=id ? model.background.find(function(t){return t.id===id;}) : null;
         if(!job)continue;
         var jobDot=firstDescendant(jobRow,'lf-agent-state'),jobMeta=firstDescendant(jobRow,'lf-bg-meta'),jobOutput=firstDescendant(jobRow,'lf-bg-output');
-        if(jobDot)jobDot.className='lf-agent-state '+(job.confirmed ? 'lf-agent-state-working' : 'lf-bg-unconfirmed');
-        if(jobMeta)jobMeta.textContent=backgroundMetaText(job)+' · '+job.observationText;
+        if(jobDot)jobDot.className=backgroundRowStateClass(job);
+        if(jobMeta)jobMeta.textContent=backgroundRowMetaText(job);
         if(jobOutput && job.output)jobOutput.textContent=streamedOutputText(job.output);
       }
       return;
@@ -5989,8 +6082,8 @@ function hookScheduledTasks(value) {
     if(!list || list.children.length !== model.background.length)return;
     for(var i=0;i<model.background.length;i++){
       var t=model.background[i],row=list.children[i],dot=firstDescendant(row,'lf-agent-state'),meta=firstDescendant(row,'lf-bg-meta');
-      if(dot)dot.className='lf-agent-state '+(t.confirmed ? 'lf-agent-state-working' : 'lf-bg-unconfirmed');
-      if(meta)meta.textContent=backgroundMetaText(t)+' · '+t.observationText;
+      if(dot)dot.className=backgroundRowStateClass(t);
+      if(meta)meta.textContent=backgroundRowMetaText(t);
       var output=firstDescendant(row,'lf-bg-output');
       if(output && t.output)output.textContent=streamedOutputText(t.output);
     }
@@ -6435,13 +6528,27 @@ function hookScheduledTasks(value) {
       var segment=pill.querySelector('.'+className);
       if(!text){if(segment && segment.parentNode)segment.parentNode.removeChild(segment);return;}
       if(!segment){
-        segment=el(doc,'span',className);
-        segment.addEventListener('click',function(e){if(e && e.stopPropagation)e.stopPropagation();var ui=uiFor(task.id);ui.expanded=true;ui.background=true;rerenderTask(task.id);});
-        var caret=pill.querySelector('.lf-pill-caret');
-        pill.insertBefore(segment,caret || null);
+        segment=runningSegmentEl(pill,task,className);
       }
-      if(segment.textContent !== text)segment.textContent=text;
-      if(segment.getAttribute('title') !== title)segment.setAttribute('title',title);
+      setRunningSegment(doc,segment,text,className==='lf-pill-running' && /^\d+ running/.test(text));
+      if(!segment.lfHover && segment.getAttribute('title') !== title)segment.setAttribute('title',title);
+    }
+
+    // A pill segment for background work or wake-ups: a click opens the card with the list open; hovering lists them in a
+    // hover card (attachBackgroundHover), which replaces the plain title where it is available.
+    function runningSegmentEl(pill, task, className) {
+      var segment=el(doc,'span',className);
+      segment.addEventListener('click',function(e){
+        if(e && e.stopPropagation)e.stopPropagation();
+        if(typeof HoverCard !== 'undefined')HoverCard.hide();
+        var ui=uiFor(task.id);ui.expanded=true;ui.background=true;rerenderTask(task.id);
+      });
+      segment.lfHover=attachBackgroundHover(doc,segment,function(){
+        return buildCellModel(task,store.entry(task.id),uiFor(task.id),now(),derive);
+      },'Click to open the list in the card');
+      var caret=pill.querySelector('.lf-pill-caret');
+      pill.insertBefore(segment,caret || null);
+      return segment;
     }
 
     function syncBackgroundSegment(pill, task, model) {
@@ -6456,14 +6563,11 @@ function hookScheduledTasks(value) {
       var segment=pill.querySelector('.lf-pill-running');
       if(!model.background.length && !['pending','unavailable'].includes(model.backgroundSourceStatus)){if(segment && segment.parentNode)segment.parentNode.removeChild(segment);return;}
       if(!segment){
-        segment=el(doc,'span','lf-pill-running');
-        segment.addEventListener('click',function(e){if(e && e.stopPropagation)e.stopPropagation();var ui=uiFor(task.id);ui.expanded=true;ui.background=true;rerenderTask(task.id);});
-        var caret=pill.querySelector('.lf-pill-caret');
-        pill.insertBefore(segment,caret || null);
+        segment=runningSegmentEl(pill,task,'lf-pill-running');
       }
       var summary=backgroundSummaryText(model.background,model.backgroundSourceStatus),title=backgroundTitle(model.background);
-      if(segment.textContent !== summary)segment.textContent=summary;
-      if(segment.getAttribute('title') !== title)segment.setAttribute('title',title);
+      setRunningSegment(doc,segment,summary,model.background.some(function(t){return t.confirmed;}));
+      if(!segment.lfHover && segment.getAttribute('title') !== title)segment.setAttribute('title',title);
     }
 
     function syncCoworkHubPill(pill, task, model) {
@@ -6874,10 +6978,18 @@ function hookScheduledTasks(value) {
       }
     }
 
+    // The chat logo's hover rows (app.js), from the last served lifecycle.usage. Empty in plain
+    // mode, where the live feed is not polled.
+    function usageRows(taskId) {
+      var entry = store.entry(taskId);
+      return compactUsageRows(entry && entry.lifecycle && entry.lifecycle.usage, now());
+    }
+
     return {
       init: init,
       isLive: isLive,
       setMode: setMode,
+      usageRows: usageRows,
       applyPaneState: applyPaneState,
       decoratePill: decoratePill,
       buildCard: buildCard,
@@ -6916,6 +7028,7 @@ function hookScheduledTasks(value) {
     formatTokenCount: formatTokenCount,
     formatLocalTime: formatLocalTime,
     usagePanelModel: usagePanelModel,
+    compactUsageRows: compactUsageRows,
     extraUsageText:extraUsageText, chatgptExtraUsageText:chatgptExtraUsageText, backgroundTasksModel:backgroundTasksModel, backgroundSummaryText:backgroundSummaryText,
     streamedOutputModel:streamedOutputModel, streamedOutputText:streamedOutputText, backgroundTitle:backgroundTitle,
     nativeSchedulesModel:nativeSchedulesModel, groupedIndicatorRoute:groupedIndicatorRoute, agyJobOwner:agyJobOwner, indicatorWakesModel:indicatorWakesModel,
@@ -6952,6 +7065,7 @@ function hookScheduledTasks(value) {
     setMode: controller.setMode,
     applyPaneState: controller.applyPaneState,
     decoratePill: controller.decoratePill,
+    usageRows: controller.usageRows,
     buildCard: controller.buildCard,
     pollTick: controller.pollTick,
     setDesktopCloudTextConsent:controller.setDesktopCloudTextConsent,

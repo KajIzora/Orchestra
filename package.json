@@ -2,52 +2,19 @@
   "name": "orchestra",
   "version": "1.0.0",
   "private": true,
-  "description": "Orchestra \u2014 local-only macOS task tracker for parallel agent workflows.",
-  "main": "electron/main.cjs",
+  "description": "Orchestra Lite — local task tracker for parallel agent workflows, on Linux.",
   "scripts": {
-    "start": "node \"$(pwd -P)/server.js\"",
-    "desktop:dev": "electron .",
-    "desktop:build": "node electron/write-runtime-env.cjs && electron-builder --mac",
-    "desktop:pack": "node electron/write-runtime-env.cjs && electron-builder --mac --dir"
+    "start": "node scripts/lite-start.js",
+    "lite:start": "node scripts/lite-start.js",
+    "lite:desktop": "node scripts/lite-desktop.js",
+    "lite:tray": "node scripts/lite-tray.js",
+    "lite:shortcut": "node scripts/lite-tray-shortcut-setup.js",
+    "lite:windows:setup": "node scripts/lite-window-setup.js"
   },
   "dependencies": {
     "express": "^4.19.2"
   },
-  "devDependencies": {
-    "electron": "^39.2.1",
-    "electron-builder": "^26.0.12"
-  },
   "engines": {
     "node": ">=22.12.0"
-  },
-  "build": {
-    "appId": "com.user.orchestra",
-    "productName": "Orchestra",
-    "mac": {
-      "category": "public.app-category.productivity",
-      "icon": "build/icon.icns",
-      "target": [
-        "dmg"
-      ]
-    },
-    "files": [
-      "electron/**/*",
-      "assets/**/*",
-      "build/runtime-env.json",
-      "server.js",
-      "scripts/claude_usage.js",
-      "scripts/claude-context-source.js",
-      "lib/**/*",
-      "public/**/*",
-      "extensions/chat-watch/**/*",
-      "package.json"
-    ],
-    "extraResources": [
-      "scripts/ax_dump.swift"
-    ],
-    "asar": true,
-    "asarUnpack": [
-      "scripts/claude-context-source.js"
-    ]
   }
 }
