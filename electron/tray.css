@@ -13,6 +13,7 @@
   --border: rgba(0, 0, 0, 0.1);
   --needs-input: #e06a5a;
   --ready-review: #2d9d78;
+  --deep: #a855c9;
   --working: #4a7dc9;
   --waiting: #d79a2a;
   --error-bg: rgba(224, 106, 90, 0.13);
@@ -217,6 +218,11 @@ body[data-placement="above"] .tray-arrow::before {
   --rail-color: var(--ready-review);
 }
 
+.task-row.attention-deep,
+.batch-row.attention-deep {
+  --rail-color: var(--deep);
+}
+
 .task-row.attention-working,
 .batch-row.attention-working {
   --rail-color: var(--working);
@@ -225,6 +231,42 @@ body[data-placement="above"] .tray-arrow::before {
 .task-row.attention-waiting,
 .batch-row.attention-waiting {
   --rail-color: var(--waiting);
+}
+
+/* Background work the census confirms running: a green count chip at the row's end, its dot fading. */
+.task-row.has-running-background {
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+}
+
+.running-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ready-review) 18%, transparent);
+  color: var(--ready-review);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: running-fade 1.6s ease-in-out infinite;
+}
+
+@keyframes running-fade {
+  50% { opacity: 0.25; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .running-dot {
+    animation-duration: 4s;
+  }
 }
 
 /* Batch grouping level: a status row that discloses the individual tasks in the batch. */
@@ -296,6 +338,7 @@ body[data-placement="above"] .tray-arrow::before {
 }
 
 .task-title,
+.task-location,
 .task-line {
   display: block;
   overflow: hidden;
@@ -370,6 +413,12 @@ body[data-placement="above"] .tray-arrow::before {
 [hidden] {
   display: none !important;
 }
+.task-location {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 14px;
+}
+
 .task-background,
 .task-live-meta,
 .task-financial {

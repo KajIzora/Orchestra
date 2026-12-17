@@ -9,7 +9,14 @@
 
   function visibleTasks(project, showBacklog) {
     const tasks = Array.isArray(project?.tasks) ? project.tasks : [];
-    return tasks.filter((task) => showBacklog || !task?.is_task_backlog);
+    const hiddenBatches = new Set(tasks.filter((task) => task?.is_batch && task.is_task_backlog).map((task) => task.id));
+    return tasks.filter((task) => showBacklog || (!task?.is_task_backlog && !hiddenBatches.has(task?.batch_parent_id)));
+  }
+
+  // Waiting set over a finished chat: a manual wait that keeps the chat binding, so the next
+  // message to the chat flips it to working (the server clears on_hold_since on re-arm).
+  function taskOnHold(task) {
+    return !!task?.on_hold_since && task.status === 'todo' && !task.watch_finished && !taskHasLinkedWatcher(task);
   }
 
   function taskHasLinkedWatcher(task) {
@@ -21,12 +28,77 @@
   }
 
   // Bulk hide/show is intentionally narrower than the per-task shortcuts. It operates only on
-  // status pills that report agent progress: working, finished, or needs-input. Idle, manual-wait,
-  // cancelled, and ordinary checked-off rows are left exactly as the user set them.
+  // working, finished, needs-input and stuck pills. Idle, manual-wait, cancelled, and ordinary
+  // checked-off rows keep their current visibility.
   function taskHasHideableProgress(task) {
     const finishedOrNeedsInput = task?.status === 'todo' && !!task?.watch_finished;
     const working = task?.status === 'waiting' && taskHasLinkedWatcher(task);
-    return finishedOrNeedsInput || working;
+    return finishedOrNeedsInput || working || task?.stuck === true;
+  }
+
+  /* ------------------------------------------------------------------ Auto sort.
+   *
+   * Shared by the board's "Auto sort" view and the menu bar, top to bottom:
+   *   HOME (a task titled HOME is pinned first) · needs input · done · deep (parked for a focused
+   *   sit-down) · done but still running background work · working · stuck · waiting (manual waits and held chats) · no state.
+   * A stuck row (blocked on another task) sits there whatever its agent state, unless it needs input.
+   * A ticked-off row has no state. Within a group the stored (manual) order holds.
+   * `task.background_running` is the served count of the agent's still-running background tasks.
+   */
+  const AUTO_SORT_RANK = Object.freeze({
+    home: 0, needs_input: 1, done: 2, deep: 3, done_running: 4, working: 5, stuck: 6, waiting: 7, none: 8,
+  });
+
+  function isHomeTask(task) {
+    return [task?.manual_title, task?.live_chat_title, task?.chat_title, String(task?.text || '').split('\n')[0]]
+      .some((title) => String(title || '').trim().toUpperCase() === 'HOME');
+  }
+
+  // The agent's own state, before the HOME pin and the user's Deep flag.
+  function taskAgentSortGroup(task, isUnobserved = () => false) {
+    if (!task || isUnobserved(task)) return 'none';
+    const finished = !!task.watch_finished && (task.status === 'todo' || task.status === 'done');
+    if (finished && task.watch_finished.needs_input) return 'needs_input';
+    if (task.status === 'done') return 'none';
+    if (finished) return task.background_running > 0 ? 'done_running' : 'done';
+    if (task.status === 'waiting') return taskHasLinkedWatcher(task) ? 'working' : 'waiting';
+    return taskOnHold(task) ? 'waiting' : 'none';
+  }
+
+  function withPinAndDeep(task, group) {
+    if (isHomeTask(task)) return 'home';
+    if (group === 'needs_input') return group;
+    if (task?.stuck) return 'stuck';
+    return task?.deep === true ? 'deep' : group;
+  }
+
+  function taskAutoSortGroup(task, isUnobserved) {
+    return withPinAndDeep(task, taskAgentSortGroup(task, isUnobserved));
+  }
+
+  // A batch moves as one row by its children: any child done-but-running puts it at the head of
+  // working, any child working puts it in working, all done puts it in done.
+  function batchAutoSortGroup(batch, children, isUnobserved) {
+    const aggregate = batch?.batch_state || {};
+    const childGroups = (Array.isArray(children) ? children : []).map((child) => taskAgentSortGroup(child, isUnobserved));
+    let group = 'none';
+    if (aggregate.override_status === 'done') group = 'done';
+    else if (aggregate.override_status === 'waiting') group = 'waiting';
+    // Nothing tracked underneath (the board's neutral eye): no state, like an untracked task.
+    else if (aggregate.all_passive === true) group = 'none';
+    else if (aggregate.status === 'needs_input') group = 'needs_input';
+    else if (childGroups.includes('done_running')) group = 'done_running';
+    else if (aggregate.status === 'working') group = 'working';
+    else if (aggregate.status === 'done') group = 'done';
+    return withPinAndDeep(batch, group);
+  }
+
+  // Stable: rows keep their incoming order inside a group.
+  function autoSortRows(rows, groupOf) {
+    return rows
+      .map((row, index) => ({ row, index, rank: AUTO_SORT_RANK[groupOf(row)] ?? AUTO_SORT_RANK.none }))
+      .sort((a, b) => a.rank - b.rank || a.index - b.index)
+      .map(({ row }) => row);
   }
 
   function hideableProgressTasks(project, showBacklog) {
@@ -153,8 +225,7 @@
    */
 
   // The board's top-level rows in board order. Batch children are drawn inside their parent, so
-  // they are not top-level rows; the backlog filter applies to top-level rows only, because an
-  // expanded batch draws all of its children regardless.
+  // they are not top-level rows. The backlog filter applies to parents and individual children.
   function topLevelTaskIds(project, showBacklog) {
     return visibleTasks(project, showBacklog)
       .filter((task) => !task?.batch_parent_id)
@@ -215,12 +286,13 @@
       const parent = byId.get(task.batch_parent_id);
       if (!parent?.is_batch) return null; // a dangling parent link is not a list to move inside
       const childIds = (parent.batch_child_ids || []).filter((id) => byId.has(id));
-      const from = childIds.indexOf(task.id);
+      const visibleIds = new Set(visibleTasks(project, showBacklog).map((task) => task.id));
+      const visibleChildren = childIds.filter((id) => visibleIds.has(id));
+      const from = visibleChildren.indexOf(task.id);
       const to = from + direction;
-      if (from === -1 || to < 0 || to >= childIds.length) return null;
-      // The members route removes the id first and re-inserts it at `index`, so for a one-step
-      // move the post-removal index and the target index are the same number.
-      return { kind: 'batch-member', batchId: parent.id, taskId: task.id, index: to };
+      if (from === -1 || to < 0 || to >= visibleChildren.length) return null;
+      // The API removes this member first; the target's stored index crosses hidden members too.
+      return { kind: 'batch-member', batchId: parent.id, taskId: task.id, index: childIds.indexOf(visibleChildren[to]) };
     }
 
     const topLevel = topLevelTaskIds(project, showBacklog);
@@ -264,6 +336,14 @@
     return { start, end, insert, caret: start + insert.length };
   }
 
+  function stuckCountdown(deadline, now = Date.now()) {
+    const seconds = Math.max(0, Math.ceil((deadline - now) / 1000));
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    const padded = value => String(value).padStart(2, '0');
+    return hours ? `${hours}:${padded(minutes)}:${padded(seconds % 60)}` : `${minutes}:${padded(seconds % 60)}`;
+  }
+
   function pillContextActions(kind, options = {}) {
     switch (kind) {
       case 'monitor':
@@ -279,10 +359,19 @@
           { id: 'edit-focus', label: 'Edit focus commands' },
           { id: 'remove-focus', label: 'Remove focus', danger: true },
         ];
-      case 'stuck':
-        return [{ id: 'clear-stuck', label: 'Clear stuck' }];
+      case 'stuck': {
+        const actions = [
+          { id: 'clear-stuck', label: 'Clear stuck' },
+          { id: 'stuck-clear-after', label: 'Auto-clear after…' },
+          { id: 'stuck-clear-at', label: 'Auto-clear at…' },
+        ];
+        if (options.hasStuckTimer) actions.push({ id: 'cancel-stuck-timer', label: 'Remove auto-clear timer' });
+        return actions;
+      }
       case 'backlog':
         return [{ id: 'remove-backlog', label: 'Remove from backlog' }];
+      case 'deep':
+        return [{ id: 'clear-deep', label: 'Clear deep' }];
       case 'context':
         return [{ id: 'clear-context', label: 'Clear context note' }];
       default:
@@ -291,6 +380,7 @@
   }
 
   return {
+    stuckCountdown,
     visibleTasks,
     taskHasLinkedWatcher,
     taskHasHideableProgress,
@@ -310,5 +400,11 @@
     isTodoContinueKey,
     todoLineContinuation,
     pillContextActions,
+    taskOnHold,
+    AUTO_SORT_RANK,
+    isHomeTask,
+    taskAutoSortGroup,
+    batchAutoSortGroup,
+    autoSortRows,
   };
 });

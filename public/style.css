@@ -164,7 +164,7 @@ textarea:focus {
 
 .app {
   /* --sidebar-w-open = the user's chosen open width (drag-resizable, persisted by JS).
-     --sidebar-w     = the *effective* track width; collapses to 44px when hidden. */
+     --sidebar-w     = the *effective* track width; collapses to 36px when hidden. */
   --sidebar-w-open: 280px;
   --sidebar-w: var(--sidebar-w-open);
   --col-w: 760px;
@@ -178,7 +178,7 @@ textarea:focus {
 }
 
 .app.projects-sidebar-hidden {
-  --sidebar-w: 44px;
+  --sidebar-w: 36px;
 }
 
 /* Live drag: track the cursor 1:1 (no easing) and don't select text under the pointer. */
@@ -290,7 +290,7 @@ textarea:focus {
 }
 
 .projects-sidebar-hidden .sidebar {
-  padding-inline: 8px;
+  padding-inline: 5px;
 }
 
 .projects-sidebar-hidden .sidebar-header {
@@ -907,7 +907,7 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 18px 24px 0;
+  padding: 18px 14px 0;
   width: 100%;
   max-width: var(--col-w);           /* the reading column */
   /* Hold a fixed, window-centered position: the margin keeps the column centered in the whole
@@ -1030,6 +1030,7 @@ textarea:focus {
 .task-item.task-progress-hidden .pill-toggle.needsinput,
 .task-item.task-progress-hidden .pill-toggle.waiting,
 .task-item.task-progress-hidden .pill-toggle.watching,
+.task-item.task-progress-hidden .pill-toggle.stuck,
 .task-item.task-progress-hidden .cursor-tracking-badge {
   display: none;
 }
@@ -1088,6 +1089,13 @@ textarea:focus {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+
+.project-item.task-drop-target {
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
 }
 
 .task-context-menu-item {
@@ -1228,11 +1236,11 @@ textarea:focus {
 
 .task-list {
   list-style: none;
-  /* T8 hit area: cancel the white column's 24px side padding so a row's clickable box reaches the
-     left and right edges of .project-view. The rows put those 24px back as their own padding, so
+  /* T8 hit area: cancel the white column's 14px side padding so a row's clickable box reaches the
+     left and right edges of .project-view. The rows put those 14px back as their own padding, so
      the text column does not move; only the hit area (and the row divider) grows. The negative
      margin lands exactly on .project-view's border box, so nothing overflows its overflow:hidden. */
-  margin: 0 -24px;
+  margin: 0 -14px;
   padding: 0;
   flex: 1;
   overflow-y: auto;
@@ -1246,9 +1254,9 @@ textarea:focus {
   /* The only stacked children are the agent header + the task row; the header owns the gap
      between them via its own margin-bottom, so no column gap here. */
   gap: 0;
-  /* 30px = the column's 24px (cancelled on .task-list above) + the row's original 6px, so the
+  /* 20px = the column's 14px (cancelled on .task-list above) + the row's original 6px, so the
      text column stays exactly where it was while the row itself spans the full white column. */
-  padding: 9px 30px 8px;
+  padding: 9px 20px 8px;
   border-bottom: 0.5px solid var(--border);
   position: relative;
   /* T7: a task row is a click target, not a text passage. Without this a shift-click extends a
@@ -1398,6 +1406,68 @@ textarea:focus {
   position: relative;
   z-index: 2;
 }
+/* A row with pills keeps them all on one line and the text wraps in whatever is left: a long line
+   wraps before the pills instead of running on into them, so a wrapped current line's tint stays a
+   clean rectangle. A zero basis capped at max-content (the live-mode rule, here for both modes)
+   ends a short line where its words end, with the pills right after it
+   (alignTaskPillsToCurrentLine pulls them to the current line). An empty text box keeps its
+   under-the-title layout. */
+.task-list .task-item-main:has(> .task-item-pills > *) > .task-text:not(.task-text-empty) {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: max-content;
+}
+.task-list .task-item-main:has(> .task-item-pills > *) > .task-text:not(.task-text-empty) ~ .task-item-pills {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+}
+
+/* Narrow pane: a pill cluster that squeezes its text stacks into rows instead, so the text gets
+   the width back (stackPillsBesideBunchedText in app.js sets the class and the column's width). */
+.task-list .task-item-main:has(> .task-item-pills > *) > .task-text:not(.task-text-empty) ~ .task-item-pills.pills-stacked {
+  flex-wrap: wrap;
+}
+
+/* A live row whose pills wrapped (placeWrappedPillsUnderLine in app.js): text and pills share the
+   cell right of the gutter, so the pills line up with the text, and they ride in a gap their line
+   opens below itself (`--pills-below-room`), so the lines after it move down rather than under them.
+   The live card still spans the row underneath. */
+.task-list .task-item-main.pills-below {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 10px;
+  align-items: start;
+}
+.task-list .task-item-main.pills-below > .task-text,
+.task-list .task-item-main.pills-below > .task-item-pills {
+  grid-row: 1;
+  grid-column: 2;
+}
+.task-list .task-item-main.pills-below:has(> .task-item-pills > *) > .task-text:not(.task-text-empty) ~ .task-item-pills {
+  flex-wrap: wrap;
+  justify-self: start;
+  margin-left: 0;
+}
+.task-list .task-item-main.pills-below > .task-live-card {
+  grid-column: 1 / -1;
+}
+.task-list .task-item-main.pills-below > .task-text-rich .pills-below-anchor {
+  margin-bottom: calc(2px + var(--pills-below-room, 0px));
+}
+
+/* Pills beside the text sit beside its current line only (stackPillsBesideBunchedText never lets a
+   pill row reach another line), so every other line runs on into the space under the pills.
+   `--pills-beside-room` is the run from the text's right edge to the pills' right edge, measured by
+   placeWrappedPillsUnderLine; it is unset for pills under the line. The current line is kept as
+   tall as the pills (`--pills-beside-height`), so a stacked cluster never reaches the next line. */
+.task-list .task-item-main:not(.pills-below) > .task-text-rich > .task-line:not(.task-line-current) {
+  margin-right: calc(-1 * var(--pills-beside-room, 0px));
+}
+.task-list .task-item-main:not(.pills-below) > .task-text-rich > .task-line-current {
+  /* Its 1px top and bottom padding are part of the pills' height. */
+  min-height: calc(var(--pills-beside-height, 0px) - 2px);
+}
+
 /* The working/status pill keeps a stable layout unit beside the other pills. Clearing and
    dismissing active states now lives in its right-click/Shift+F10 menu. */
 .monitor-group {
@@ -1669,6 +1739,11 @@ textarea:focus {
   opacity: 1;
 }
 
+.pill.deep {
+  background: color-mix(in srgb, var(--color-magenta) 18%, transparent);
+  color: var(--color-magenta);
+}
+
 .pill-toggle {
   border: 0.5px solid transparent;
   cursor: pointer;
@@ -1898,35 +1973,6 @@ textarea:focus {
   line-height: 1.45;
 }
 
-.cursor-run-tabs {
-  display: flex;
-  flex: 0 0 auto;
-  gap: 6px;
-  margin-bottom: 10px;
-  border-bottom: 0.5px solid var(--border);
-}
-
-.cursor-run-tab {
-  padding: 6px 10px;
-  margin-bottom: -0.5px;
-  border: 0.5px solid transparent;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-
-.cursor-run-tab:hover {
-  background: var(--hover);
-  color: var(--text-primary);
-}
-
-.cursor-run-tab.active {
-  background: var(--bg-app);
-  border-color: var(--border);
-  border-bottom-color: var(--bg-app);
-  color: var(--text-primary);
-}
-
 .cursor-modal-body {
   display: flex;
   flex: 1 1 auto;
@@ -1946,59 +1992,153 @@ textarea:focus {
   display: none;
 }
 
-/* P14 — per-instance settings at the top of the Settings tab, above the hook installers. */
-.app-settings-section {
-  margin-bottom: 16px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--border);
+/* Settings dialog: options for every project, in titled sections. */
+.settings-modal {
+  max-width: 560px;
+  max-height: min(88vh, calc(100dvh - 48px), 760px);
+  gap: 12px;
 }
 
-.app-settings-section .app-setting-row {
+.settings-intro {
+  margin: -4px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.settings-section {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  background: var(--bg-sidebar);
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.settings-section h4 {
+  margin: 0 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-section .hint {
+  margin: 0;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 10px;
+  align-items: center;
+  font-size: 13px;
+}
+
+.settings-grid select,
+.settings-grid input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.settings-grid select {
+  font: inherit;
+  color: inherit;
+  background: var(--bg-pane);
+  border: 0.5px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 7px 8px;
+}
+
+.app-setting-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  margin-top: 4px;
   color: var(--text-primary);
   font-size: 13px;
   cursor: pointer;
 }
 
-.app-settings-section .hint {
-  margin: 0;
+.settings-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
 }
 
-.app-settings-section #setting-cic-panel-text-status:not(:empty) {
+.settings-inline [role="status"],
+.settings-agent span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+#setting-cic-panel-text-status:not(:empty) {
   color: var(--danger);
   font-size: 12px;
 }
-.auto-context-settings-actions { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
-#auto-context-settings select, #auto-context-settings input { width: 100%; box-sizing: border-box; }
+
+.auto-context-settings-actions { display: flex; align-items: center; gap: 10px; }
 .auto-context-test-result { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 
 .cursor-hook-install-all {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-bottom: 16px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--border);
+  gap: 6px;
 }
 
-.cursor-hook-install-all .hint {
-  margin: 0;
-}
-
-.cursor-hook-install-all #install-all-hooks-status {
+.settings-advanced summary {
+  cursor: pointer;
   color: var(--text-secondary);
   font-size: 12px;
+}
+
+.settings-advanced[open] summary {
+  margin-bottom: 6px;
 }
 
 .cursor-hook-controls {
   display: flex;
-  flex-direction: column;
+  align-items: center;
   gap: 8px;
-  margin-bottom: 12px;
-  color: var(--text-secondary);
-  font-size: 12px;
+  padding: 4px 0;
+}
+
+.settings-agent {
+  flex: 1;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.settings-agent span {
+  margin-left: 6px;
+}
+
+.cursor-hook-controls .ghost-button,
+.settings-inline .ghost-button,
+.auto-context-settings-actions .ghost-button {
+  width: auto;
+}
+
+.sidebar-settings-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.projects-sidebar-hidden .sidebar-settings-label {
+  display: none;
+}
+
+/* The flex rows above would override the UA `[hidden]` rule; a surface this build does not track
+   hides its rows and sections. */
+.settings-section[hidden],
+.settings-option[hidden],
+.app-setting-row[hidden],
+.settings-inline[hidden],
+.cursor-hook-install-all[hidden],
+.cursor-hook-controls[hidden],
+.sidebar-settings-btn[hidden] {
+  display: none;
 }
 
 .watch-source-choices {
@@ -2448,6 +2588,9 @@ textarea.add-title-text {
 .task-line-current.fl-waiting {
   background: color-mix(in srgb, var(--color-amber) 15%, transparent);
 }
+.task-line-current.fl-deep {
+  background: color-mix(in srgb, var(--color-magenta) 16%, transparent);
+}
 /* When the first-line (highlight) bar carries a note/prompt pill, vertically centre the row within
    that bar (flex align-items is true-centre, unlike vertical-align) while keeping it left-aligned. */
 .task-line-current:has(.tl-prompt) {
@@ -2777,6 +2920,32 @@ textarea.add-title-text {
 .pill.stuck:not(.off) {
   cursor: grab;
 }
+.stuck-countdown {
+  margin-inline-start: 4px;
+  font-variant-numeric: tabular-nums;
+}
+#stuck-timer-dialog {
+  color: var(--text-primary);
+}
+#stuck-timer-dialog:not([open]) {
+  display: none;
+}
+#stuck-timer-dialog form {
+  display: grid;
+  gap: 8px;
+}
+#stuck-timer-value {
+  justify-self: start;
+  padding: 5px 8px;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-pane);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+}
+#stuck-timer-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.35);
+}
 .task-item.is-stuck {
   background: color-mix(in srgb, var(--color-coral) 5%, transparent);
 }
@@ -2858,6 +3027,11 @@ body.blocker-dragging {
 #cursor-wait-manual.active {
   background: var(--color-amber);
   border-color: var(--color-amber);
+  color: #fff;
+}
+#cursor-wait-deep.active {
+  background: var(--color-magenta);
+  border-color: var(--color-magenta);
   color: #fff;
 }
 /* "Context" glows indigo once the task has a note written. */
@@ -3084,7 +3258,69 @@ body.blocker-dragging {
   color: var(--context-fg);
   border-color: transparent;
 }
-.pill.task-context.out-of-date { opacity: 0.55; }
+/* Hover card (public/hover_card.js): one floating panel for pill and logo hovers. */
+.hover-card {
+  position: fixed;
+  z-index: 1000;
+  max-width: min(480px, calc(100vw - 16px));
+  padding: 8px 0 6px;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-pane);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.14);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.hover-card[hidden] { display: none; }
+
+/* Context pill hover: the auto context with bold labels, then the start of your own note. */
+.context-hover { width: min(380px, calc(100vw - 16px)); }
+
+/* Chat logo hover (usageHoverEl): ctx, 5h, weekly — label, figure, reset time in three columns. */
+.usage-hover {
+  display: grid;
+  grid-template-columns: auto auto auto;
+  column-gap: 12px;
+  row-gap: 2px;
+  padding: 2px 12px 2px;
+  font-size: 12px;
+}
+.usage-hover-label { color: var(--text-secondary); }
+.usage-hover-value {
+  text-align: right;
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-weight: 600;
+}
+.usage-hover-note { color: var(--text-muted); }
+.context-hover-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 12px 4px;
+  color: var(--context-fg);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.context-hover-meta { color: var(--text-muted); font-weight: 400; letter-spacing: 0; }
+.context-hover-body {
+  padding: 0 12px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+}
+.context-hover-body.out-of-date { opacity: 0.55; }
+.context-hover-body + .context-hover-head { padding-top: 8px; border-top: 0.5px solid var(--border); }
+.context-hover-note { color: var(--text-secondary); }
+.context-hover-foot {
+  padding: 6px 12px 0;
+  border-top: 0.5px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+}
 .auto-context-section {
   padding: 12px 14px;
   border: 0.5px solid var(--border);

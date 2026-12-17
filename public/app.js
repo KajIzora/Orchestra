@@ -42,6 +42,7 @@
   const TASK_PROGRESS_HIDDEN_IDS_KEY = 'orchestra.task-progress-hidden-task-ids';
   const PROJECT_WAITING_BADGES_HIDDEN_KEY = 'orchestra.project-waiting-badges-hidden';
   const SHOW_TASK_BACKLOG_KEY = 'orchestra.show-task-backlog';
+  const AUTO_SORT_KEY = 'orchestra.auto-sort';
 
   const state = {
     data: { version: 1, projects: [] },
@@ -73,8 +74,13 @@
     taskProgressHiddenIds: readTaskProgressHiddenIds(),
     /** When false, tasks with is_task_backlog are omitted from the list. */
     showTaskBacklog: readShowTaskBacklogPreference(),
+    autoSort: readAutoSortPreference(),
+    /** Top-level row ids in the order last drawn, so rows hold still under the pointer. */
+    autoSortShownIds: null,
+    autoSortPending: false,
     projectsSidebarVisible: true,
     taskSortable: null,
+    taskDropProjectId: null,
     /**
      * T13: one Sortable per rendered `ul.batch-children`. They share a drag group with the top-level
      * list so a task can be dragged in or out of a batch, and they are torn down on every full
@@ -122,6 +128,7 @@
     projectName: document.getElementById('project-name'),
     projectTaskSummaryDisplay: document.getElementById('project-task-summary-display'),
     toggleTaskBacklogBtn: document.getElementById('toggle-task-backlog-btn'),
+    toggleAutoSortBtn: document.getElementById('toggle-auto-sort-btn'),
     toggleAllProgressBtn: document.getElementById('toggle-all-progress-btn'),
     focusBtn: document.getElementById('focus-btn'),
     workspaceBtn: document.getElementById('workspace-btn'),
@@ -159,6 +166,7 @@
     cursorWaitBacklog: document.getElementById('cursor-wait-backlog'),
     cursorWaitFocus: document.getElementById('cursor-wait-focus'),
     cursorWaitContext: document.getElementById('cursor-wait-context'),
+    cursorWaitDeep: document.getElementById('cursor-wait-deep'),
     cursorWaitAddTitle: document.getElementById('cursor-wait-add-title'),
     addTitleModal: document.getElementById('add-title-modal'),
     addTitleForm: document.querySelector('#add-title-modal form'),
@@ -193,9 +201,9 @@
     contextNoteCancel: document.getElementById('context-note-cancel'),
     contextNoteClose: document.getElementById('context-note-close'),
     cursorModalCancel: document.getElementById('cursor-modal-cancel'),
-    cursorModalTabs: document.querySelectorAll('[data-cursor-modal-tab]'),
-    cursorWatchPanel: document.getElementById('cursor-watch-panel'),
-    cursorSettingsPanel: document.getElementById('cursor-settings-panel'),
+    settingsBtn: document.getElementById('settings-btn'),
+    settingsModal: document.getElementById('settings-modal'),
+    settingsDone: document.getElementById('settings-done'),
     watchSourceChoices: document.getElementById('watch-source-choices'),
     watchSubsourceToggle: document.getElementById('watch-subsource-toggle'),
     watchSearch: document.getElementById('watch-search'),
@@ -233,6 +241,11 @@
     settingGrokCursorAccountPeriodStatus: document.getElementById('setting-grok-cursor-account-period-status'),
     settingAgyCliAccountLimits: document.getElementById('setting-agy-cli-account-limits'),
     settingAgyCliAccountLimitsStatus: document.getElementById('setting-agy-cli-account-limits-status'),
+    settingAutoTodoOnWatch: document.getElementById('setting-auto-todo-on-watch'),
+    settingAutoTodoOnPrompt: document.getElementById('setting-auto-todo-on-prompt'),
+    settingAutoTodoManual: document.getElementById('setting-auto-todo-manual'),
+    settingAutoTodoClearCompleted: document.getElementById('setting-auto-todo-clear-completed'),
+    settingClaudeOrdinaryContent: document.getElementById('setting-claude-ordinary-content'),
     installAllHooksBtn: document.getElementById('install-all-hooks-btn'),
     installAllHooksStatus: document.getElementById('install-all-hooks-status'),
     installLocalClaudeHooksBtn: document.getElementById('install-local-claude-hooks-btn'),
@@ -400,6 +413,14 @@
     }
   }
 
+  function readAutoSortPreference() {
+    try {
+      return localStorage.getItem(AUTO_SORT_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
   function writeShowTaskBacklogPreference(show) {
     try {
       localStorage.setItem(SHOW_TASK_BACKLOG_KEY, show ? 'true' : 'false');
@@ -420,8 +441,7 @@
 
   // The visible task set (what the list shows, respecting the backlog filter).
   function visibleProjectTasks(project) {
-    const showBacklog = state.showTaskBacklog;
-    return project.tasks.filter((t) => showBacklog || !t.is_task_backlog);
+    return window.TaskInteractions.visibleTasks(project, state.showTaskBacklog);
   }
 
   // Header button: "Show all progress" when any visible task is collapsed, else "Hide all progress".
@@ -807,6 +827,7 @@
     renderSidebar();
     renderPane(options);
     if (contextNoteContext && !els.contextNoteModal.hidden) renderAutoContextSection();
+    syncAutoTodoEditing();
   }
 
   // O45: what the board says after Orchestra's background service lost access to files
@@ -963,6 +984,20 @@
       li.addEventListener('click', () => {
         state.selectedProjectId = project.id;
         render();
+      });
+      li.addEventListener('dragover', (event) => {
+        if (project.id === state.selectedProjectId || !els.taskList.classList.contains(TASK_DRAG_ACTIVE_CLASS)) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        li.classList.add('task-drop-target');
+      });
+      li.addEventListener('dragleave', (event) => {
+        if (!event.relatedTarget || !li.contains(event.relatedTarget)) li.classList.remove('task-drop-target');
+      });
+      li.addEventListener('drop', (event) => {
+        if (!li.classList.contains('task-drop-target')) return;
+        event.preventDefault();
+        state.taskDropProjectId = project.id;
       });
 
       container.appendChild(li);
@@ -1122,21 +1157,23 @@
       (!cloudCoworkUnobserved(t) && t.status === 'todo' && t.watch_finished && !t.watch_finished.needs_input);
     const done = counted.filter(isDone).length;
     const waiting = counted.filter((t) => !cloudCoworkUnobserved(t)
-      && (t.is_batch ? t.batch_state?.status === 'working' : t.status === 'waiting')).length;
+      && (t.is_batch ? t.batch_state?.status === 'working' : t.status === 'waiting' || window.TaskInteractions.taskOnHold(t))).length;
     const open = counted.length - done - waiting;
     els.taskSummary.textContent = `${open} open · ${waiting} tracking · ${done} done`;
   }
 
   function updateWaitingPillLabels(project) {
     for (const task of project.tasks) {
-      if (task.status !== 'waiting') continue;
+      const onHold = window.TaskInteractions.taskOnHold(task);
+      if (task.status !== 'waiting' && !onHold) continue;
       const li = els.taskList.querySelector(`.task-item[data-id="${task.id}"]`);
       if (!li) continue;
       const btn = li.querySelector('.pill-toggle.waiting');
       if (!btn) continue;
+      const since = onHold ? task.on_hold_since : task.waiting_since;
       const label = btn.querySelector('.pill-label');
-      if (label) label.textContent = formatWaiting(task.waiting_since);
-      else btn.textContent = formatWaiting(task.waiting_since);
+      if (label) label.textContent = formatWaiting(since);
+      else btn.textContent = formatWaiting(since);
     }
   }
 
@@ -1157,11 +1194,45 @@
     }
   }
 
+  /**
+   * Auto sort (header toggle): the top-level rows by state — see TaskInteractions.AUTO_SORT_RANK.
+   * Batch children keep their own order; a batch moves as one row. While the pointer is over the
+   * list, rows that were already drawn keep their places, so a row never jumps out from under a
+   * click; the list re-sorts when the pointer leaves.
+   */
+  function autoSortTopLevel(project, rows) {
+    if (!state.autoSort) {
+      state.autoSortShownIds = null;
+      return rows;
+    }
+    const byId = new Map(project.tasks.map((task) => [task.id, task]));
+    const ti = window.TaskInteractions;
+    const sorted = ti.autoSortRows(rows, (task) => (task.is_batch
+      ? ti.batchAutoSortGroup(task, (task.batch_child_ids || []).map((id) => byId.get(id)).filter(Boolean), cloudCoworkUnobserved)
+      : ti.taskAutoSortGroup(task, cloudCoworkUnobserved)));
+    let shown = sorted;
+    const previous = state.autoSortShownIds;
+    if (previous && els.taskList.matches(':hover')) {
+      const slot = new Map(previous.map((id, index) => [id, index]));
+      const at = (task, index) => (slot.has(task.id) ? slot.get(task.id) : previous.length + index);
+      shown = sorted.map((task, index) => ({ task, key: at(task, index) }))
+        .sort((x, y) => x.key - y.key)
+        .map(({ task }) => task);
+    }
+    state.autoSortPending = shown.some((task, index) => task !== sorted[index]);
+    state.autoSortShownIds = shown.map((task) => task.id);
+    return shown;
+  }
+
   function renderTasks(project) {
     if (sortableDragInFlight()) return; // see sortableDragInFlight()
-    const showBacklog = state.showTaskBacklog;
-    const tasksToRender = project.tasks.filter((t) => showBacklog || !t.is_task_backlog);
+    const tasksToRender = visibleProjectTasks(project);
     const visibleIds = new Set(tasksToRender.map((t) => t.id));
+    state.selectedTaskIds = new Set([...state.selectedTaskIds].filter((id) => visibleIds.has(id)));
+    if (state.selectedTaskId && !visibleIds.has(state.selectedTaskId)) {
+      state.selectedTaskId = null;
+      syncDesktopSelectedTaskShortcut();
+    }
     if (state.editingTaskId && !visibleIds.has(state.editingTaskId)) {
       state.editingTaskId = null;
       state.editingTaskDraft = null;
@@ -1196,7 +1267,7 @@
       });
     }
     clearTaskListElement();
-    tasksToRender.filter((task) => !task.batch_parent_id).forEach((task) => {
+    autoSortTopLevel(project, tasksToRender.filter((task) => !task.batch_parent_id)).forEach((task) => {
       els.taskList.appendChild(task.is_batch ? buildBatchItem(project, task) : buildTaskItem(project, task));
     });
     for (const [taskId, preserved] of preservedLiveCards) {
@@ -1255,18 +1326,34 @@
         // Synchronously, before any await: onEnd fires for a cancelled drag too, and the marker
         // must not survive into the refresh.
         els.taskList.classList.remove(TASK_DRAG_ACTIVE_CLASS);
+        els.projectList.querySelectorAll('.task-drop-target').forEach(row => row.classList.remove('task-drop-target'));
         const fromBatchId = batchIdOf(event.from);
         const toBatchId = batchIdOf(event.to);
         const movedId = event.item?.dataset?.id;
+        const pointer = event.originalEvent?.changedTouches?.[0] || event.originalEvent;
+        const fallbackDrop = ['mouseup', 'pointerup', 'touchend'].includes(event.originalEvent?.type);
+        const pointTarget = fallbackDrop && Number.isFinite(pointer?.clientX) && Number.isFinite(pointer?.clientY)
+          ? document.elementFromPoint(pointer.clientX, pointer.clientY)
+          : null;
+        const destinationProjectId = state.taskDropProjectId || pointTarget?.closest('.project-item')?.dataset.id;
+        state.taskDropProjectId = null;
+        if (movedId && destinationProjectId && destinationProjectId !== project.id) {
+          await moveTaskToProject(project.id, movedId, destinationProjectId);
+          return;
+        }
         try {
           if (!fromBatchId && !toBatchId) {
             const visibleIds = [...els.taskList.children].filter((el) => el.classList.contains('task-item')).map((el) => el.dataset.id);
             const ids = getFullTaskOrderAfterVisibleReorder(project, visibleIds);
             await api('POST', `/api/projects/${project.id}/tasks/reorder`, { ids });
           } else if (toBatchId) {
+            // DOM positions omit hidden backlog members; the API indexes the full member list.
+            const batch = project.tasks.find((task) => task.id === toBatchId);
+            const memberIds = (batch.batch_child_ids || []).filter((id) => id !== movedId);
+            const nextId = event.item.nextElementSibling?.dataset.id;
             await api('POST', `/api/projects/${project.id}/batches/${toBatchId}/members`, {
               task_ids: [movedId],
-              index: event.newIndex,
+              index: nextId ? memberIds.indexOf(nextId) : memberIds.length,
             });
           } else {
             const result = await api('DELETE', `/api/projects/${project.id}/batches/${fromBatchId}/members/${movedId}`);
@@ -1316,8 +1403,7 @@
     }
     renderBatchEditBanner(project);
     afterLayout(() => {
-      alignTaskPillsToCurrentLine();
-      alignPillsUnderTitle();
+      layoutTaskPills();
       renderBlockerLines();
     });
     // The list now reflects the current data — record its signature so the 2s poll can skip
@@ -1340,20 +1426,71 @@
     return setTimeout(fn, 0);
   }
 
+  // Every pill pass, in order: each row picks beside, stacked or under (stackPillsBesideBunchedText),
+  // pills under their line are placed, then every cluster is aligned to its line and the title.
+  function layoutTaskPills() {
+    stackPillsBesideBunchedText();
+    placeWrappedPillsUnderLine();
+    alignTaskPillsToCurrentLine();
+    alignPillsUnderTitle();
+  }
+
+  // Pills under their line (chosen by stackPillsBesideBunchedText, or a live row whose pills still
+  // wrapped) go under the line they belong to (the highlighted current line, else the first line),
+  // lined up with the text, and the lines after that one move down below them (`.pills-below` in
+  // style.css; alignTaskPillsToCurrentLine sets their offset). Batched: reset, read, then write.
+  function placeWrappedPillsUnderLine() {
+    if (!els.taskList) return;
+    const rows = [];
+    els.taskList.querySelectorAll('.task-item-main').forEach((main) => {
+      main.style.removeProperty('--pills-below-room');
+      main.style.removeProperty('--pills-beside-room');
+      main.style.removeProperty('--pills-beside-height');
+      main.querySelectorAll('.pills-below-anchor').forEach((line) => line.classList.remove('pills-below-anchor'));
+      const wrap = main.querySelector(':scope > .task-text-rich:not(.task-text-empty)');
+      const pills = main.querySelector(':scope > .task-item-pills');
+      if (!wrap || !pills || !pills.children.length) { main.classList.remove('pills-below'); return; }
+      pills.style.marginTop = '';
+      pills.style.transform = '';
+      rows.push({ main, wrap, pills });
+    });
+    const under = rows.filter((r) => r.main.classList.contains('pills-below')
+      || r.pills.getBoundingClientRect().left < r.wrap.getBoundingClientRect().left);
+    under.forEach((r) => {
+      r.main.classList.add('pills-below');
+      const line = r.wrap.querySelector('.task-line-current') || r.wrap.querySelector('.task-line');
+      if (line) line.classList.add('pills-below-anchor');
+    });
+    const heights = under.map((r) => r.pills.getBoundingClientRect().height);
+    // Pills beside the text sit beside its current line only, so the other lines may run on under
+    // them: the run from the text's right edge to the pills' right edge (`--pills-beside-room`). The
+    // current line is kept at least as tall as the pills (`--pills-beside-height`), so a stacked
+    // cluster's last row never reaches the line below it.
+    const besideRows = rows.filter((r) => !under.includes(r));
+    const reach = besideRows.map((r) => {
+      const pillsRect = r.pills.getBoundingClientRect();
+      return { room: pillsRect.right - r.wrap.getBoundingClientRect().right, height: pillsRect.height };
+    });
+    under.forEach((r, i) => r.main.style.setProperty('--pills-below-room', `${Math.round(heights[i] + 6)}px`));
+    besideRows.forEach((r, i) => {
+      if (reach[i].room <= 0) return;
+      r.main.style.setProperty('--pills-beside-room', `${Math.floor(reach[i].room)}px`);
+      r.main.style.setProperty('--pills-beside-height', `${Math.ceil(reach[i].height)}px`);
+    });
+  }
+
   // Park each task's pill cluster beside the "current" line (firstActiveLineIndex) — BOTH axes.
   //
-  // Vertical: drop the cluster to the current line, not always the first, so checking off the top
-  // item carries the pills down with the highlight.
+  // Vertical: level with the current line's FIRST visual line, so checking off the top item carries
+  // the pills down with the highlight, and a wrapped line's pills sit beside its top, never after
+  // its last word.
   //
-  // Horizontal: the cluster is a flex sibling of the WHOLE text block, so its left edge is set by
-  // the block's widest line — a long line above or below shoved the pill far away from a short
-  // current line. The pill is pulled back with a transform so it lands immediately after the
-  // current line's own text. A transform and not a negative margin on purpose: a margin gives the
-  // freed space back to the text cell (`flex: 0 1 auto`), which re-wraps the text under the
-  // measurement that just ran — the pill would chase a moving target. A transform paints only.
-  //
-  // A wrapped current line anchors to its LAST visual line (end of the text, and that line's top);
-  // when the line fills the row there is nothing to pull back and the pill keeps the row's edge.
+  // Horizontal: the cluster follows the WHOLE text block, whose width is its widest line, so a long
+  // line above or below would shove it away from a short current line. It is pulled back with a
+  // transform to the right edge of the current line's own text. A transform and not a negative
+  // margin: a margin hands the freed space back to the text cell, which re-wraps the text under the
+  // measurement that just ran. The text never runs into the pills' reserved column (style.css), so
+  // a wrapped line's widest visual line ends at the block edge and needs no pull.
   //
   // Measured because lines wrap, so it runs after layout; two passes (read all rects, then write
   // all styles) keep one item's write from reflowing the next mid-read.
@@ -1373,23 +1510,30 @@
         ? li.querySelector(':scope > .task-item-main > .task-text-rich')
         : li.querySelector('.task-text-rich');
       const current = wrap ? wrap.querySelector('.task-line-current') : null;
-      if (!wrap || !current) {
+      // Pills under their line (placeWrappedPillsUnderLine) sit in the gap that line opens below itself.
+      const under = wrap && pills.parentElement?.classList.contains('pills-below')
+        ? wrap.querySelector('.pills-below-anchor') || wrap : null;
+      if (under) {
+        const below = under.getBoundingClientRect().bottom - wrap.getBoundingClientRect().top;
+        writes.push([pills, `${Math.round(below + 4)}px`, '']);
+        return;
+      }
+      if (!current) {
         writes.push([pills, '', '']);
         return;
       }
       const wrapRect = wrap.getBoundingClientRect();
-      const currentRect = current.getBoundingClientRect();
-      // The rendered text of the current line, one rect per visual line. An empty text cell keeps
-      // its documented reach-to-the-pill click target (`.task-text-empty`), so it is never pulled.
-      const textRects = wrap.classList.contains('task-text-empty') ? [] : currentLineTextRects(current);
-      const last = textRects.length ? textRects[textRects.length - 1] : null;
-      const firstTop = textRects.length ? Math.min(...textRects.map((r) => r.top)) : 0;
-      // Vertical: the line's own top, plus however far its last visual line sits below its first.
-      const offset = (currentRect.top - wrapRect.top) + (last ? Math.max(0, last.top - firstTop) : 0);
-      // Horizontal: the gap between the block's right edge (where the pill is parked today) and the
-      // end of that last visual line. Clamped at 0 — `.task-line-current` has a -6px side margin,
-      // so the widest line's text can sit a hair past the block edge.
-      const pull = last ? Math.max(0, wrapRect.right - last.right) : 0;
+      const offset = current.getBoundingClientRect().top - wrapRect.top;
+      // An empty text cell keeps its documented reach-to-the-pill click target, so it is never pulled.
+      // Nor is a stacked cluster (stackPillsBesideBunchedText): its lower rows sit beside the lines
+      // under the current one, so it stays at the block edge.
+      const unpulled = wrap.classList.contains('task-text-empty') || pills.classList?.contains('pills-stacked');
+      const textRects = unpulled ? [] : currentLineTextRects(current);
+      // Clamped at 0: `.task-line-current` has a -6px side margin, so the text can sit a hair past
+      // the block edge.
+      // A wrapped current line's tint fills the block (fit-content of a wrapping line is the whole
+      // width), even when its widest visual line stops short, so the pills stay at the block edge.
+      const pull = textRects.length === 1 ? Math.max(0, wrapRect.right - textRects[0].right) : 0;
       writes.push([
         pills,
         offset > 1 ? `${Math.round(offset)}px` : '',
@@ -1402,9 +1546,108 @@
     });
   }
 
-  // Client rects of a current line's rendered text — one per visual line, so a wrapped line reports
-  // where its LAST row of glyphs ends. Zero-width rects (a blank line's zero-width space, an empty
-  // inline) are dropped: they carry no text to sit beside.
+  // A narrow window squeezes a row's text into a thin column beside its pills. Three layouts are
+  // weighed for each row, and the shortest wins (ties go to the earlier one):
+  //   1. the pills in one row beside the current line, the line wrapping as it must;
+  //   2. the cluster narrowed into 2, 3, ... rows (`.pills-stacked`), but only while the current
+  //      line still has at least as many lines as the pills take, so no pill row sits beside a
+  //      different line of the task;
+  //   3. the pills under the current line (`.pills-below`, placed by placeWrappedPillsUnderLine),
+  //      the line getting the whole width. A row whose pills wrapped (live mode) has no layout 1.
+  // So "Send to charles" squeezed into 3 lines beside one pill row moves the pills under it, and
+  // a 2-line line keeps its single pill row rather than a second row hanging beside the next line.
+  // Rows are independent, so each trial writes every row, then reads them all, then keeps or
+  // reverts: one reflow per trial, not per row.
+  function stackPillsBesideBunchedText() {
+    if (!els.taskList) return;
+    const rows = [];
+    els.taskList.querySelectorAll('.task-item-main').forEach((main) => {
+      main.classList.remove('pills-below');
+      main.style.removeProperty('--pills-beside-room');
+      main.style.removeProperty('--pills-beside-height');
+      const wrap = main.querySelector(':scope > .task-text-rich:not(.task-text-empty)');
+      const pills = main.querySelector(':scope > .task-item-pills');
+      if (!wrap || !pills || !pills.children.length) return;
+      pills.classList.remove('pills-stacked');
+      pills.style.width = '';
+      rows.push({ main, wrap, pills });
+    });
+    // The line the pills belong to: the highlighted current line, else the first line.
+    const firstLine = (r) => r.wrap.querySelector('.task-line-current') || r.wrap.querySelector('.task-line') || r.wrap;
+    const firstLineLines = (r) => Math.round(firstLine(r).getBoundingClientRect().height / r.lineHeight);
+    // Pills beside the text start right of it; wrapped ones start back at the row's left edge.
+    const beside = (r) => r.pills.getBoundingClientRect().left >= r.wrap.getBoundingClientRect().left;
+    const pillsHeight = (r) => r.pills.getBoundingClientRect().height;
+    rows.forEach((r) => {
+      const widths = Array.from(r.pills.children).map((el) => el.getBoundingClientRect().width).filter((w) => w > 0);
+      r.steps = pillStackWidths(widths, parseFloat(getComputedStyle(r.pills).columnGap) || 0);
+      r.lineHeight = parseFloat(getComputedStyle(r.wrap.querySelector('.task-line') || r.wrap).lineHeight) || 20;
+      r.best = beside(r) ? { step: null, height: Math.max(firstLineLines(r) * r.lineHeight, pillsHeight(r)) } : null;
+      r.next = 0;
+    });
+    // Ever narrower columns. Once the pills take as many rows as the line has lines, every narrower
+    // step only adds rows: stop there.
+    for (;;) {
+      const trying = rows.filter((r) => r.next < r.steps.length);
+      if (!trying.length) break;
+      trying.forEach((r) => {
+        r.pills.classList.add('pills-stacked');
+        r.pills.style.width = `${r.steps[r.next].width}px`;
+      });
+      const reads = trying.map((r) => ({ lines: firstLineLines(r), beside: beside(r), height: pillsHeight(r) }));
+      trying.forEach((r, i) => {
+        const step = r.steps[r.next], read = reads[i];
+        const height = Math.max(read.lines * r.lineHeight, read.height);
+        if (read.beside && read.lines >= step.rows && (!r.best || height < r.best.height)) r.best = { step, height };
+        r.next = read.beside && read.lines <= step.rows ? r.steps.length : r.next + 1;
+      });
+    }
+    rows.forEach((r) => {
+      r.pills.classList.remove('pills-stacked');
+      r.pills.style.width = '';
+      r.main.classList.add('pills-below');
+    });
+    const under = rows.map((r) => firstLineLines(r) * r.lineHeight + pillsHeight(r) + 6);
+    rows.forEach((r, i) => {
+      if (!r.best || under[i] < r.best.height) return;
+      r.main.classList.remove('pills-below');
+      r.pills.classList.toggle('pills-stacked', !!r.best.step);
+      r.pills.style.width = r.best.step ? `${r.best.step.width}px` : '';
+    });
+  }
+
+  // The narrowing steps for a pill cluster: for 2, 3, ... rows, the narrowest width at which the
+  // pills, wrapping in order, take that many rows. Pills keep their order, so every candidate width
+  // is one run of consecutive pills (with the gaps between them).
+  function pillStackWidths(widths, gap) {
+    const rowsAt = (w) => {
+      let rows = 1;
+      let used = -gap;
+      widths.forEach((pw) => {
+        if (used + gap + pw > w + 0.5 && used > 0) { rows += 1; used = pw; } else used += gap + pw;
+      });
+      return rows;
+    };
+    const candidates = [];
+    for (let i = 0; i < widths.length; i += 1) {
+      let run = -gap;
+      for (let j = i; j < widths.length; j += 1) {
+        run += gap + widths[j];
+        candidates.push(Math.ceil(run) + 1);
+      }
+    }
+    const best = new Map();
+    // No narrower than the widest pill: a pill never overflows its column.
+    const widest = Math.ceil(Math.max(0, ...widths)) + 1;
+    candidates.filter((w) => w >= widest).forEach((w) => {
+      const rows = rowsAt(w);
+      if (rows > 1 && (!best.has(rows) || w < best.get(rows))) best.set(rows, w);
+    });
+    return [...best.entries()].sort((a, b) => a[0] - b[0]).map(([rows, width]) => ({ rows, width }));
+  }
+
+  // Client rects of a current line's rendered text — one per visual line. Zero-width rects (a blank
+  // line's zero-width space, an empty inline) are dropped: they carry no text to sit beside.
   function currentLineTextRects(lineEl) {
     if (!document.createRange) return [];
     const range = document.createRange();
@@ -1568,14 +1811,19 @@
       const box = document.createElement('button');
       box.type = 'button';
       box.className = 'tl-interactive tl-check' + (checked ? ' checked' : '');
-      box.title = 'Click: cross out · Double-click: remove line';
+      box.title = 'Click: cross out · Double-click: remove line · Ctrl+Shift+double-click: remove all crossed-out lines';
+      // Ctrl+Shift (Cmd+Shift on a Mac, where Ctrl+click is a right-click) clears every checked
+      // line at once; its two clicks must not toggle the box first.
+      const sweep = (e) => (e.ctrlKey || e.metaKey) && e.shiftKey;
       box.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (sweep(e)) return;
         toggleCheckboxLine(ctx.project, ctx.task, lineIdx);
       });
       box.addEventListener('dblclick', (e) => {
         e.stopPropagation();
-        removeTaskLine(ctx.project, ctx.task, lineIdx);
+        if (sweep(e)) removeCheckedTaskLines(ctx.project, ctx.task);
+        else removeTaskLine(ctx.project, ctx.task, lineIdx);
       });
       lineEl.appendChild(box);
       const textSpan = document.createElement('span');
@@ -1773,6 +2021,8 @@
   }
 
   function taskAgentStateClass(task) {
+    // Deep overrides every agent tint (the done pill itself stays).
+    if (task.deep === true) return 'fl-deep';
     if (cloudCoworkUnobserved(task)) return '';
     if (task.is_batch === true) {
       // A batch's note tints to ITS pill — the override/passive/aggregate precedence
@@ -1798,7 +2048,7 @@
     if (task.status === 'waiting' || (isChecked && (hasWatcher || task.waiting_since))) {
       return hasWatcher ? 'fl-working' : 'fl-waiting';
     }
-    return '';
+    return window.TaskInteractions.taskOnHold(task) ? 'fl-waiting' : '';
   }
 
   // Display-mode render of the whole task text. First line = "working on now".
@@ -1869,6 +2119,15 @@
     // Multi-line removal is untouched — the splice result is patched exactly as before whenever
     // any text is left.
     patchTask(project, task, { text: next.trim() ? next : `${indent}[ ]` });
+  }
+
+  function removeCheckedTaskLines(project, task) {
+    const lines = String(task.text || '').split('\n');
+    const kept = lines.filter((line) => !/^\s*\[(x|X)\]/.test(line));
+    if (kept.length === lines.length) return;
+    const next = kept.join('\n');
+    // Same floor as removeTaskLine: a task left with no text keeps one empty checkbox line.
+    patchTask(project, task, { text: next.trim() ? next : '[ ]' });
   }
 
   // While editing a task's text box we show note/prompt tokens bare (just "#NOTE"/"#PROMPT"), so
@@ -2205,6 +2464,11 @@
       logo.innerHTML = mark;
       logo.style.color = platformTintVar(markKind);
     }
+    // Hover: the chat's ctx and the sign-in's 5-hour and weekly limits, read at hover time from the
+    // live feed so the numbers are the latest poll's, not the render's.
+    if (typeof HoverCard !== 'undefined' && typeof LiveFeedUI !== 'undefined' && LiveFeedUI.usageRows) {
+      HoverCard.attach(logo, () => usageHoverEl(LiveFeedUI.usageRows(task.id)));
+    }
     hdr.appendChild(logo);
 
     // Middle segments, joined by muted separator dots — only present segments get a dot.
@@ -2378,6 +2642,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
   function updateModalTaskButtons(task) {
     if (els.cursorWaitStuck) els.cursorWaitStuck.classList.toggle('active', !!task.stuck);
     if (els.cursorWaitBacklog) els.cursorWaitBacklog.classList.toggle('active', !!task.is_task_backlog);
+    if (els.cursorWaitDeep) els.cursorWaitDeep.classList.toggle('active', task.deep === true);
     // Focus is always labeled "Focus"; the orange active state means it's editable (has focus targets set).
     if (els.cursorWaitFocus) {
       els.cursorWaitFocus.classList.toggle('active', getTaskFocusCommands(task).length > 0);
@@ -2388,7 +2653,8 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     }
     // "Waiting" glows yellow when the task is a manual wait (waiting status, no agent watcher).
     if (els.cursorWaitManual) {
-      els.cursorWaitManual.classList.toggle('active', task.status === 'waiting' && !taskHasWatcher(task));
+      els.cursorWaitManual.classList.toggle('active',
+        (task.status === 'waiting' && !taskHasWatcher(task)) || window.TaskInteractions.taskOnHold(task));
     }
     // On a BATCH parent, Waiting and Set-to-done are the two halves of one display override (the
     // parent's own status), so both have to read as on/off — otherwise the second click looks like
@@ -2425,8 +2691,15 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
         return patchTask(project, task, { focus_commands: [], focus_items: [] });
       case 'clear-stuck':
         return patchTask(project, task, { stuck: false });
+      case 'stuck-clear-after':
+      case 'stuck-clear-at':
+        return openStuckTimer(project, task, actionId === 'stuck-clear-after');
+      case 'cancel-stuck-timer':
+        return patchTask(project, task, { stuck_until: null });
       case 'remove-backlog':
         return patchTask(project, task, { is_task_backlog: false });
+      case 'clear-deep':
+        return patchTask(project, task, { deep: false });
       case 'clear-context':
         return patchTask(project, task, { context_note: '' });
       default:
@@ -2468,16 +2741,70 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     });
   }
 
-  // Row pills for stuck/backlog. They're turned ON from the monitor modal; once on, right-clicking
-  // the pill exposes its removal action. Stuck still supports drag-to-link.
+  function openStuckTimer(project, task, relative) {
+    const dialog = document.getElementById('stuck-timer-dialog');
+    const form = dialog.querySelector('form');
+    const input = document.getElementById('stuck-timer-value');
+    const save = form.querySelector('[type="submit"]');
+    const cancel = form.querySelector('[type="button"]');
+    document.getElementById('stuck-timer-label').textContent = relative ? 'Minutes from now' : 'Local date and time';
+    input.type = relative ? 'number' : 'datetime-local';
+    if (relative) input.min = '1';
+    else input.removeAttribute('min');
+    if (relative) {
+      input.value = task.stuck_until ? String(Math.max(1, Math.ceil((task.stuck_until - Date.now()) / 60_000))) : '15';
+    } else if (task.stuck_until) {
+      const deadline = new Date(task.stuck_until);
+      input.value = new Date(task.stuck_until - deadline.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+    } else {
+      input.value = '';
+    }
+    input.setCustomValidity('');
+    input.oninput = () => input.setCustomValidity('');
+    cancel.onclick = () => dialog.close();
+    dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const now = Date.now();
+      const deadline = relative ? now + input.valueAsNumber * 60_000 : new Date(input.value).getTime();
+      if (!Number.isSafeInteger(deadline) || deadline <= now) {
+        input.setCustomValidity('Choose a future date and time');
+        input.reportValidity();
+        return;
+      }
+      save.disabled = cancel.disabled = true;
+      try {
+        await api('PATCH', `/api/projects/${project.id}/tasks/${task.id}`, { stuck_until: deadline });
+        dialog.close();
+        await refresh();
+      } catch (error) {
+        toast(error.message, true);
+      } finally {
+        save.disabled = cancel.disabled = false;
+      }
+    };
+    dialog.showModal();
+  }
+
   function buildStuckPill(project, task) {
     const pill = document.createElement('button');
     pill.type = 'button';
     pill.className = 'pill pill-toggle stuck';
     pill.textContent = 'stuck';
-    pill.title = 'Stuck — drag onto the blocking task; right-click to clear.';
+    pill.title = 'Stuck — drag onto the blocking task; right-click for actions.';
+    if (task.stuck_until) {
+      const deadline = new Date(task.stuck_until).toLocaleString();
+      pill.title += ` Auto-clears at ${deadline}.`;
+      pill.setAttribute('aria-label', `Stuck, clears at ${deadline}`);
+      const countdown = document.createElement('span');
+      countdown.className = 'stuck-countdown';
+      countdown.dataset.stuckDeadline = task.stuck_until;
+      countdown.setAttribute('aria-hidden', 'true');
+      countdown.textContent = window.TaskInteractions.stuckCountdown(task.stuck_until);
+      pill.appendChild(countdown);
+    }
     attachStuckDrag(pill, project, task);
-    attachTaskPillContextMenu(pill, project, task, 'stuck');
+    attachTaskPillContextMenu(pill, project, task, 'stuck', { hasStuckTimer: !!task.stuck_until });
     return pill;
   }
 
@@ -2548,6 +2875,21 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     } else if (state.showTaskBacklog) {
       pills.appendChild(buildBacklogTogglePill(project, task));
     }
+    // Deep = "the agent is done; this needs a long focused sit-down". Switched on from the monitor
+    // modal; the server drops it when a done agent starts working again.
+    if (task.deep === true) {
+      const deepPill = document.createElement('button');
+      deepPill.type = 'button';
+      deepPill.className = 'pill pill-toggle deep';
+      deepPill.textContent = 'deep';
+      deepPill.title = 'Deep work — needs a focused sit-down. Click or right-click to clear';
+      deepPill.addEventListener('click', (e) => {
+        e.stopPropagation();
+        patchTask(project, task, { deep: false });
+      });
+      attachTaskPillContextMenu(deepPill, project, task, 'deep');
+      pills.appendChild(deepPill);
+    }
 
     // Context note — a "where I left off" page you write for yourself. You add/open it from the
     // monitor menu (the "Context" button there); the pill only appears on the row once a note
@@ -2557,16 +2899,13 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       contextPill.type = 'button';
       contextPill.className = 'pill pill-toggle task-context';
       setPillContent(contextPill, CONTEXT_ICON_SVG, 'context');
-      contextPill.title = task.auto_context?.unavailable_reason || (task.auto_context?.text
-        ? `${task.auto_context.text}${task.auto_context.out_of_date ? '\n(from before your last message)' : ''}`
-        : 'Context note — click to read or edit your re-orientation notes');
-      contextPill.classList.toggle('out-of-date', task.auto_context?.out_of_date === true);
+      contextPill.setAttribute('aria-label', 'Context');
+      if (typeof HoverCard !== 'undefined') HoverCard.attach(contextPill, () => contextHoverEl(task));
       contextPill.addEventListener('click', (e) => {
         e.stopPropagation();
         openContextModal(project, task);
       });
       if (String(task.context_note || '').trim()) {
-        contextPill.title += '; right-click to clear the manual note';
         attachTaskPillContextMenu(contextPill, project, task, 'context');
       }
       pills.appendChild(contextPill);
@@ -2707,16 +3046,21 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
             frame = 0;
             if (realign) {
               realign = false;
-              alignTaskPillsToCurrentLine();
-              alignPillsUnderTitle();
+              layoutTaskPills();
             }
             renderBlockerLines();
           });
         };
-        window.addEventListener('resize', () => {
+        const resized = () => {
           realign = true;
           schedule();
-        });
+        };
+        window.addEventListener('resize', resized);
+        // Opening or closing the projects sidebar (or dragging its edge) moves the task list with
+        // no window resize or scroll: the pane it is centred in changes width, animated over every
+        // frame of the --sidebar-w transition, so watch the pane itself.
+        const pane = document.querySelector('.pane');
+        if (pane && typeof ResizeObserver === 'function') new ResizeObserver(resized).observe(pane);
         // Capture phase: the task list is its own scroller and a scroll event does not bubble, so a
         // bubble-phase window listener would never see the rows move under the arrow.
         window.addEventListener('scroll', schedule, true);
@@ -3280,7 +3624,8 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     dot.textContent = '·';
     const plat = document.createElement('span');
     plat.className = 'hdr-plat';
-    plat.textContent = 'Batch';
+    // The kind label carries the batch's full member count, completed members included.
+    plat.textContent = `Batch · ${(batch.batch_child_ids || []).length}`;
     header.append(toggle, logo, title, dot, plat);
 
     // The batch's own task row, built from the same parts a task row is: grip + checkbox in the
@@ -3324,7 +3669,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     const children = document.createElement('ul');
     children.className = 'batch-children';
     children.hidden = collapsed;
-    const byId = new Map(project.tasks.map((task) => [task.id, task]));
+    const byId = new Map(visibleProjectTasks(project).map((task) => [task.id, task]));
     (batch.batch_child_ids || []).map((id) => byId.get(id)).filter(Boolean).forEach((task) => {
       const child = buildTaskItem(project, task);
       child.classList.add('batch-child');
@@ -3615,14 +3960,15 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     // finished/cancelled marker (the server keeps them all across the tick).
     const isChecked = task.status === 'done';
     const hasWatcher = taskHasWatcher(task);
-    const isWaiting = task.status === 'waiting' || (isChecked && (hasWatcher || !!task.waiting_since));
+    const onHold = window.TaskInteractions.taskOnHold(task);
+    const isWaiting = task.status === 'waiting' || onHold || (isChecked && (hasWatcher || !!task.waiting_since));
     const isFinished = (task.status === 'todo' || isChecked) && !!task.watch_finished;
     // Cancelled: turn aborted before finishing. The discriminator (StateContract) is watch_finished
     // nulled + a retained completed_watch_tracking marked clear_cancelled. Mutually exclusive with
     // isFinished (needs watch_finished) and the live/waiting states (no watcher, no wait clock),
     // so it can't double-fire.
     const isCancelled =
-      (task.status === 'todo' || isChecked) && !task.watch_finished && !hasWatcher
+      (task.status === 'todo' || isChecked) && !task.watch_finished && !hasWatcher && !onHold
       && !!(task.completed_watch_tracking && task.completed_watch_tracking.clear_cancelled === true);
     // In live mode a tracked task keeps the STANDARD status pill; it's just decorated with a caret
     // (expands the live-feed card) and, while working, a live timer — same pill, same sizing. The
@@ -3698,9 +4044,10 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
           'Tracking an agent — clears itself when it finishes. Click to change; ⌘-click to hide progress; right-click to clear.';
       } else if (isWaiting) {
         monitorBtn.className = 'pill pill-toggle waiting';
-        setPillContent(monitorBtn, HOURGLASS_ICON_SVG, formatWaiting(task.waiting_since));
-        monitorBtn.title =
-          'Waiting — you check this one yourself. Click to switch to tracking; ⌘-click to hide progress; right-click to clear.';
+        setPillContent(monitorBtn, HOURGLASS_ICON_SVG, formatWaiting(onHold ? task.on_hold_since : task.waiting_since));
+        monitorBtn.title = onHold
+          ? 'Waiting — still linked to its chat: a new message there flips it back to working. Right-click to clear.'
+          : 'Waiting — you check this one yourself. Click to switch to tracking; ⌘-click to hide progress; right-click to clear.';
       } else if (task.archived_watch_tracking) {
         monitorBtn.className = 'pill pill-toggle monitor';
         setPillContent(monitorBtn, EYE_ICON_SVG, 'archived link');
@@ -4053,7 +4400,8 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     if (tasks.length === 1) return deleteTask(project, tasks[0]);
     const ids = new Set(tasks.map((t) => t.id));
     const ordered = project.tasks;
-    const visible = (t) => state.showTaskBacklog || !t.is_task_backlog;
+    const visibleIds = new Set(visibleProjectTasks(project).map((t) => t.id));
+    const visible = (t) => visibleIds.has(t.id);
     const firstIdx = ordered.findIndex((t) => ids.has(t.id));
     let nextSelectedId = null;
     for (let i = firstIdx - 1; i >= 0; i--) {
@@ -4163,8 +4511,54 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       onClick: () => runAutoTodo(target) };
   }
 
+  // The on-request switch, as last drawn in Settings or served with the board.
+  const autoTodoManualOn = () => (appSettingsDrawn.settings.auto_todo_manual ?? state.data?.auto_todo_manual) !== false;
+
+  // Tell the server which text box is open, so a TODO from a sent prompt waits for it to close
+  // instead of being overwritten when the draft is saved.
+  let autoTodoReportedEditing = null;
+  function syncAutoTodoEditing() {
+    const current = state.editingTaskId ? autoTodoTaskFor(state.editingTaskId) : null;
+    const key = current ? `${current.project.id}/${current.task.id}` : null;
+    if (key === autoTodoReportedEditing) return;
+    const previous = autoTodoReportedEditing;
+    autoTodoReportedEditing = key;
+    const report = (path, editing) => api('POST', `/api/projects/${path}/auto-todo/editing`, { editing })
+      .then(() => { if (!editing) refresh({ preserveTaskList: true }).catch(() => {}); }).catch(() => {});
+    if (previous) report(previous.replace('/', '/tasks/'), false);
+    if (key) report(key.replace('/', '/tasks/'), true);
+  }
+
+  // Ctrl+. : in the open editor, fill the empty `[ ]` line under the cursor; on a selected task,
+  // tick the first unchecked TODO and add the new one under it.
+  async function runAutoTodoShortcut() {
+    if (!autoTodoManualOn()) { toast('Auto TODO on request is turned off in Settings.', true); return; }
+    const input = document.activeElement;
+    if (input instanceof HTMLTextAreaElement && input.classList.contains('task-text-input')) {
+      const target = autoTodoEditorTarget(input);
+      if (!target) { toast('Put the cursor on an empty [ ] line, or close the editor to add a new line.', true); return; }
+      const reason = autoTodoDisabledReason(autoTodoTaskFor(target.taskId)?.task);
+      if (reason) { toast(`Auto TODO: ${reason}.`, true); return; }
+      await runAutoTodo(target);
+      return;
+    }
+    const found = state.selectedTaskId ? autoTodoTaskFor(state.selectedTaskId) : null;
+    if (!found) { toast('Select a task first.', true); return; }
+    const reason = autoTodoDisabledReason(found.task);
+    if (reason) { toast(`Auto TODO: ${reason}.`, true); return; }
+    toast('Auto TODO: writing…');
+    try {
+      const result = await api('POST', `/api/projects/${found.project.id}/tasks/${found.task.id}/auto-todo/append`);
+      toast(result.held ? 'Auto TODO will be added when you close the text box.' : 'Auto TODO added.');
+      await refresh({ preserveTaskList: true });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
   // The `[ ]` line under a right-click in the open task editor (there is only ever one), or null.
   function autoTodoEditorTarget(element) {
+    if (!autoTodoManualOn()) return null;
     if (!(element instanceof HTMLTextAreaElement) || !element.classList.contains('task-text-input')) return null;
     const found = state.editingTaskId ? autoTodoTaskFor(state.editingTaskId) : null;
     const target = found && window.AutoTodoText.autoTodoTarget(element.value, element.selectionStart);
@@ -4174,6 +4568,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
   // The rendered `[ ]` line under a right-click on a task row, or null. Display lines are the
   // saved text's lines, one element each.
   function autoTodoDisplayTarget(project, task, element) {
+    if (!autoTodoManualOn()) return null;
     const lineEl = element?.closest?.('.task-line');
     const wrap = lineEl?.parentElement;
     if (!wrap?.classList.contains('task-text-rich') || wrap.closest('[data-id]')?.dataset.id !== task.id) return null;
@@ -4290,6 +4685,11 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
   // state synchronously (null when the line does not qualify), so that menu never reads a stale
   // answer. In a browser it opens the text menu above for a `[ ]` line and leaves others alone.
   function setupAutoTodoContextMenu() {
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== '.' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      event.preventDefault();
+      runAutoTodoShortcut();
+    }, true);
     document.addEventListener('contextmenu', (event) => {
       autoTodoLastContextTarget = event.target;
       const target = autoTodoEditorTarget(event.target);
@@ -4364,6 +4764,17 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
         onClick: () => (task.is_batch ? toggleBatchProgressHidden(task) : toggleTaskProgressHidden(task.id)),
       },
     ];
+    const destinations = state.data.projects.filter(candidate => candidate.id !== project.id);
+    if (destinations.length) {
+      items.push({
+        id: 'move-task',
+        label: 'Move to project…',
+        onClick: () => openTaskActionMenu(x, y, destinations.map(destination => ({
+          label: destination.name,
+          onClick: () => moveTaskToProject(project.id, task.id, destination.id),
+        })), { label: 'Move to project' }),
+      });
+    }
     if (canBatch) {
       items.push({
         id: 'batch-tasks',
@@ -4400,6 +4811,19 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       items,
       { label: 'Task actions' }
     );
+  }
+
+  async function moveTaskToProject(projectId, taskId, destinationProjectId) {
+    const destination = state.data.projects.find(project => project.id === destinationProjectId);
+    try {
+      await api('POST', `/api/projects/${projectId}/tasks/${taskId}/move`, {
+        destination_project_id: destinationProjectId,
+      });
+      toast(`Moved to ${destination?.name || 'project'}`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+    await refresh();
   }
 
   function closeTaskContextMenu(options = {}) {
@@ -4698,6 +5122,94 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     if (editing) setTimeout(() => els.contextNoteTextarea.focus(), 0);
   }
 
+  // Auto context is three labelled lines (Goal / You asked or You ran / Status or Now; older
+  // summaries say Result). Render the labels bold and everything else as literal text; anything
+  // without a label stays plain.
+  const AUTO_CONTEXT_LABEL_RE = /^(Goal|You asked|You ran|Status|Result|Now):/;
+  function renderAutoContextText(container, text) {
+    const lines = String(text).split('\n');
+    if (!lines.some((line) => AUTO_CONTEXT_LABEL_RE.test(line))) {
+      container.textContent = text;
+      return;
+    }
+    container.textContent = '';
+    lines.forEach((line, i) => {
+      if (i) container.appendChild(document.createTextNode('\n'));
+      const label = AUTO_CONTEXT_LABEL_RE.exec(line);
+      if (label) {
+        const strong = document.createElement('strong');
+        strong.textContent = label[0];
+        container.appendChild(strong);
+      }
+      container.appendChild(document.createTextNode(label ? line.slice(label[0].length) : line));
+    });
+  }
+
+  /** The chat logo's usage card: one row per stated figure, or null (no card) when none is. */
+  function usageHoverEl(rows) {
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const wrap = document.createElement('div');
+    wrap.className = 'usage-hover';
+    for (const row of rows) {
+      for (const [cls, text] of [['usage-hover-label', row.label], ['usage-hover-value', row.value], ['usage-hover-note', row.note]]) {
+        const cell = document.createElement('span');
+        cell.className = cls;
+        cell.textContent = text;
+        wrap.appendChild(cell);
+      }
+    }
+    return wrap;
+  }
+
+  // The context pill's hover card: the auto context with bold labels, the start of your own note,
+  // and what a click does.
+  function contextHoverEl(task) {
+    const summary = task.auto_context || {};
+    const note = String(task.context_note || '').trim();
+    const wrap = document.createElement('div');
+    wrap.className = 'context-hover';
+    const section = (title, meta) => {
+      const head = document.createElement('div');
+      head.className = 'context-hover-head';
+      head.textContent = title;
+      if (meta) {
+        const small = document.createElement('span');
+        small.className = 'context-hover-meta';
+        small.textContent = meta;
+        head.appendChild(small);
+      }
+      wrap.appendChild(head);
+    };
+    if (summary.unavailable_reason) {
+      section('Auto context');
+      const body = document.createElement('div');
+      body.className = 'context-hover-body';
+      body.textContent = summary.unavailable_reason;
+      wrap.appendChild(body);
+    } else if (String(summary.text || '').trim()) {
+      const when = summary.generated_at
+        ? new Date(summary.generated_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+        : '';
+      section('Auto context', summary.out_of_date ? 'from before your last message' : when);
+      const body = document.createElement('div');
+      body.className = 'context-hover-body' + (summary.out_of_date ? ' out-of-date' : '');
+      renderAutoContextText(body, summary.text);
+      wrap.appendChild(body);
+    }
+    if (note) {
+      section('Your note');
+      const body = document.createElement('div');
+      body.className = 'context-hover-body context-hover-note';
+      body.textContent = note.length > 240 ? `${note.slice(0, 240)}…` : note;
+      wrap.appendChild(body);
+    }
+    const foot = document.createElement('div');
+    foot.className = 'context-hover-foot';
+    foot.textContent = note ? 'Click to open · right-click to clear your note' : 'Click to open';
+    wrap.appendChild(foot);
+    return wrap;
+  }
+
   function renderAutoContextSection() {
     const { task } = contextNoteModalTarget();
     if (!task || !els.autoContextSection) return;
@@ -4709,8 +5221,8 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     els.autoContextToggleLabel.hidden = !available;
     els.autoContextRegenerate.hidden = !available;
     els.autoContextRegenerate.disabled = !enabled || !available || task.auto_context_off === true || !!summary.pending;
-    els.autoContextText.textContent = summary.unavailable_reason || summary.text ||
-      (enabled ? 'No summary yet.' : 'Auto context is off.');
+    if (available && summary.text) renderAutoContextText(els.autoContextText, summary.text);
+    else els.autoContextText.textContent = summary.unavailable_reason || (enabled ? 'No summary yet.' : 'Auto context is off.');
     els.autoContextText.classList.toggle('out-of-date', available && summary.out_of_date === true);
     const parts = [];
     if (available) {
@@ -4949,20 +5461,19 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     }, intervalMs);
   }
 
-  function setCursorModalTab(tabName) {
-    const selected = tabName === 'settings' ? 'settings' : 'watching';
-    els.cursorModalTabs.forEach((tab) => {
-      const isActive = tab.dataset.cursorModalTab === selected;
-      tab.classList.toggle('active', isActive);
-      tab.setAttribute('aria-selected', String(isActive));
-    });
-    els.cursorWatchPanel.hidden = selected !== 'watching';
-    els.cursorWatchPanel.classList.toggle('active', selected === 'watching');
-    els.cursorSettingsPanel.hidden = selected !== 'settings';
-    els.cursorSettingsPanel.classList.toggle('active', selected === 'settings');
-    // Read the instance's own settings each time the tab is shown: another window (or a curl) may
+  // Settings that apply to every project, in their own dialog from the sidebar's Settings button.
+  // It needs no selected project or task.
+  function openSettings() {
+    els.settingsModal.hidden = false;
+    // Read the instance's own settings each time the dialog opens: another window (or a curl) may
     // have changed them since this page loaded.
-    if (selected === 'settings') loadAppSettings();
+    loadAppSettings();
+    updateHookStatus().catch(() => {});
+    els.settingsDone.focus();
+  }
+
+  function closeSettings() {
+    els.settingsModal.hidden = true;
   }
 
   /**
@@ -4994,6 +5505,12 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       env: 'ORCHESTRA_LIVEFEED_GROK_CURSOR_ACCOUNT' },
     agy_cli_account_limits_optin: { box: 'settingAgyCliAccountLimits', status: 'settingAgyCliAccountLimitsStatus',
       env: 'ORCHESTRA_LIVEFEED_AGY_CLI_ACCOUNT' },
+    // Auto TODO (server.js AUTO_TODO_SETTING_KEYS): the first three are on unless turned off.
+    auto_todo_on_watch: { box: 'settingAutoTodoOnWatch' },
+    auto_todo_on_prompt: { box: 'settingAutoTodoOnPrompt' },
+    auto_todo_manual: { box: 'settingAutoTodoManual' },
+    auto_todo_clear_completed: { box: 'settingAutoTodoClearCompleted' },
+    claude_ordinary_content_optin: { box: 'settingClaudeOrdinaryContent' },
   };
   const appSettingsSaving = new Set();
   let appSettingsRequests = 0;
@@ -6260,11 +6777,8 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
 
   async function linkWatchRow(project, task, row, options = {}) {
     if (row.kind === 'ide_agent') {
-      const ordinaryClaude = row.provider === 'claude' && ['cli','desktop','plugin'].includes(row.surface)
-        && row.source === 'local' && (!row.execution_mode || row.execution_mode === 'local')
-        && !['claude-code-cloud-native-cache','claude-hub-native-disk-tree','claude-cowork-cloud-hook-bridge'].includes(row.source_kind);
-      const ordinaryContent = ordinaryClaude && window.confirm(
-        'Show this watch’s prompt and Bash content in Orchestra? You can turn this off in the live card.');
+      // Prompt and Bash details for a local Claude Code watch follow the Settings checkbox
+      // (claude_ordinary_content_optin), applied by the server; the live card can still change them.
       await api('POST', `/api/projects/${project.id}/tasks/${task.id}/watch-link`, {
         kind: 'ide_agent',
         provider: row.provider,
@@ -6277,7 +6791,6 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
         cache_owner_sha256: row.cache_owner_sha256,
         native_owner_source: row.native_owner_source,
         native_session_id: row.native_session_id,
-        ...(ordinaryClaude ? { ordinary_content_optin: ordinaryContent } : {}),
         repository: row.repository,
         session_id: row.session_id,
         transcript_path: row.transcript_path,
@@ -6998,7 +7511,6 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     };
     els.cursorRunModal.hidden = false;
     updateModalTaskButtons(task);
-    setCursorModalTab('watching');
     els.watchSearch.hidden = true;
     els.watchSearch.value = '';
     els.processHiddenForm.hidden = true;
@@ -7010,7 +7522,6 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     // live agents already listed. (This used to restore a per-task saved
     // platform and otherwise show a "choose a platform" hint; both are gone.)
     await showAllWatchPlatforms(project, task);
-    updateHookStatus(project).catch(() => {});
   }
 
   const HOOK_INSTALL_AGENTS = [
@@ -7019,7 +7530,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     { key: 'codex', label: 'Codex', localPath: '/api/codex-hooks/install-local' },
   ];
 
-  async function installAllAgentHooks(project) {
+  async function installAllAgentHooks() {
     const localResults = await Promise.all(
       HOOK_INSTALL_AGENTS.map(async (agent) => {
         try {
@@ -7055,12 +7566,11 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     return { allOk, message };
   }
 
-  async function updateHookStatus(project) {
+  async function updateHookStatus() {
     const hooks = {};
     if (!els.claudeHookStatusText) return;
     try {
-      const q = project?.id ? `?project_id=${encodeURIComponent(project.id)}` : '';
-      const st = await api('GET', `/api/claude-hooks/status${q}`);
+      const st = await api('GET', '/api/claude-hooks/status');
       hooks.claude = st.local;
       const reason = st.local?.reinstall_reason ? ` (${st.local.reinstall_reason})` : '';
       const local = st.local?.needs_reinstall ? `local: update needed${reason}`
@@ -7071,8 +7581,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     }
     if (!els.geminiHookStatusText) return;
     try {
-      const q = project?.id ? `?project_id=${encodeURIComponent(project.id)}` : '';
-      const st = await api('GET', `/api/gemini-hooks/status${q}`);
+      const st = await api('GET', '/api/gemini-hooks/status');
       hooks.gemini = st.local;
       const local = st.local?.needs_reinstall ? 'local: update needed'
         : st.local?.installed ? 'local: installed' : 'local: missing';
@@ -7082,8 +7591,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     }
     if (els.codexHookStatusText) {
       try {
-        const q = project?.id ? `?project_id=${encodeURIComponent(project.id)}` : '';
-        const st = await api('GET', `/api/codex-hooks/status${q}`);
+        const st = await api('GET', '/api/codex-hooks/status');
         hooks.codex = st.local;
         const local = st.local?.needs_reinstall ? 'local: update needed'
           : st.local?.installed ? 'local: installed' : 'local: missing';
@@ -7095,11 +7603,6 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
 
 
   function setupCursorRunModal() {
-    els.cursorModalTabs.forEach((tab) => {
-      tab.addEventListener('click', () => {
-        setCursorModalTab(tab.dataset.cursorModalTab);
-      });
-    });
     els.cursorModalCancel.addEventListener('click', () => closeCursorModal());
     els.cursorBatchSwitch?.addEventListener('click', () => {
       if (!cursorModalContext) return;
@@ -7144,6 +7647,13 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       const next = !ctx.task.is_task_backlog;
       els.cursorWaitBacklog.classList.toggle('active', next);
       await patchTask(ctx.project, ctx.task, { is_task_backlog: next });
+    });
+    els.cursorWaitDeep.addEventListener('click', async () => {
+      const ctx = modalProjectTask();
+      if (!ctx) return;
+      const next = ctx.task.deep !== true;
+      els.cursorWaitDeep.classList.toggle('active', next);
+      await patchTask(ctx.project, ctx.task, { deep: next });
     });
     els.cursorWaitFocus.addEventListener('click', () => {
       const ctx = modalProjectTask();
@@ -7260,10 +7770,9 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     for (const [key, spec] of Object.entries(APP_SETTING_BOXES)) {
       els[spec.box]?.addEventListener('change', event => saveAppSetting(key, event.target.checked === true));
     }
+    // Settings -> Hooks is this machine only, with no project or task in context: every install
+    // refreshes the status lines itself.
     els.installAllHooksBtn?.addEventListener('click', async () => {
-      const project = cursorModalContext
-        ? state.data.projects.find((p) => p.id === cursorModalContext.projectId)
-        : null;
       const buttons = [
         els.installAllHooksBtn,
         els.installLocalClaudeHooksBtn,
@@ -7275,13 +7784,13 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       });
       if (els.installAllHooksStatus) els.installAllHooksStatus.textContent = 'Installing…';
       try {
-        const outcome = await installAllAgentHooks(project);
+        const outcome = await installAllAgentHooks();
         const { allOk, message } = summarizeInstallAllHooks(outcome);
         toast(message, !allOk);
         if (els.installAllHooksStatus) {
           els.installAllHooksStatus.textContent = allOk ? 'Done.' : message;
         }
-        if (project) await updateHookStatus(project);
+        await updateHookStatus();
       } catch (err) {
         toast(err.message, true);
         if (els.installAllHooksStatus) els.installAllHooksStatus.textContent = err.message;
@@ -7295,9 +7804,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       try {
         await api('POST', '/api/claude-hooks/install-local');
         toast('Local Claude tracking installed. Restart Claude sessions to enable approval updates.');
-        if (!cursorModalContext) return;
-        const project = state.data.projects.find((p) => p.id === cursorModalContext.projectId);
-        await updateHookStatus(project);
+        await updateHookStatus();
       } catch (err) {
         toast(err.message, true);
       }
@@ -7313,10 +7820,8 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     els.installLocalGeminiHooksBtn?.addEventListener('click', async () => {
       try {
         await api('POST', '/api/gemini-hooks/install-local');
-        toast('Local Gemini hooks installed.');
-        if (!cursorModalContext) return;
-        const project = state.data.projects.find((p) => p.id === cursorModalContext.projectId);
-        await updateHookStatus(project);
+        toast('Local Antigravity hooks installed.');
+        await updateHookStatus();
       } catch (err) {
         toast(err.message, true);
       }
@@ -7334,7 +7839,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
         const data = await api('POST', '/api/codex-hooks/install-local');
         if (data?.trust?.ok) toast('Installed local Codex hooks and recorded Codex trust for them.');
         else toast(`Installed local Codex hooks, but Codex trust was not recorded (${data?.trust?.error || 'unknown'}). Approve Orchestra's hooks in Codex.`, true);
-        await updateHookStatus(state.data.projects.find(p => p.id === cursorModalContext?.projectId));
+        await updateHookStatus();
       } catch (err) {
         toast(err.message, true);
       }
@@ -7465,9 +7970,18 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       // Live-feed delta poll piggybacks this same 2s tick. It is a no-op in plain mode and
       // fails quietly (cells simply show nothing new) — see live_feed_ui.js pollTick.
       if (window.LiveFeedUI) LiveFeedUI.pollTick();
-      if (!hasLinkedWaitingTasks()) return;
+      const time = Date.now();
+      const timerDue = state.data.projects.some(project =>
+        project.tasks.some(task => task.stuck_until && task.stuck_until <= time));
+      if (!timerDue && !hasLinkedWaitingTasks()) return;
       refresh({ preserveTaskList: true }).catch(() => {});
     }, 2_000);
+    setInterval(() => {
+      const time = Date.now();
+      els.taskList.querySelectorAll('[data-stuck-deadline]').forEach(countdown => {
+        countdown.textContent = window.TaskInteractions.stuckCountdown(Number(countdown.dataset.stuckDeadline), time);
+      });
+    }, 1000);
   }
 
   // --- Project forms ---
@@ -8535,8 +9049,6 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       renderCursorWorkspaceFields(form, getProjectCursorWorkspaces(project));
       form.querySelector('[name="task_summary"]').value = project.task_summary || '';
       form.querySelector('[name="is_backlog"]').checked = isBacklogProject(project);
-      // Projects saved before the switch existed have no field and count as on.
-      form.querySelector('[name="auto_todo"]').checked = project.auto_todo !== false;
       // Live mode is a per-project display preference (persisted by LiveFeedUI in localStorage).
       form.querySelector('[name="live_mode"]').checked = !!(window.LiveFeedUI && LiveFeedUI.isLive(project));
       buildColorRow(colorRow, selectedColor, (c) => (selectedColor = c));
@@ -8560,7 +9072,6 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
       const cursor_workspaces = collectCursorWorkspaces(form);
       const task_summary = form.querySelector('[name="task_summary"]').value;
       const is_backlog = form.querySelector('[name="is_backlog"]').checked;
-      const auto_todo = form.querySelector('[name="auto_todo"]').checked;
       const live = form.querySelector('[name="live_mode"]').checked;
       if (!name) return;
       try {
@@ -8572,7 +9083,6 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
           cursor_workspaces,
           task_summary,
           is_backlog,
-          auto_todo,
           color: selectedColor,
         });
         form.hidden = true;
@@ -8599,6 +9109,33 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
         toast(err.message, true);
       }
     });
+  }
+
+  function applyAutoSortHeaderButton() {
+    if (!els.toggleAutoSortBtn) return;
+    els.toggleAutoSortBtn.textContent = state.autoSort ? 'Manual order' : 'Auto sort';
+    els.toggleAutoSortBtn.title = state.autoSort
+      ? 'Back to your own row order'
+      : 'Sort rows by state: HOME, needs input, done, deep, working, stuck, waiting, no state';
+  }
+
+  function setupAutoSortHeaderButton() {
+    els.toggleAutoSortBtn?.addEventListener('click', () => {
+      state.autoSort = !state.autoSort;
+      try {
+        localStorage.setItem(AUTO_SORT_KEY, state.autoSort ? 'true' : 'false');
+      } catch {
+        // Ignore storage failures.
+      }
+      applyAutoSortHeaderButton();
+      state.autoSortShownIds = null;
+      renderPane();
+    });
+    // Rows held still under the pointer take their sorted places once it leaves the list.
+    els.taskList.addEventListener('mouseleave', () => {
+      if (state.autoSort && state.autoSortPending && !sortableDragInFlight()) renderPane();
+    });
+    applyAutoSortHeaderButton();
   }
 
   function setupTaskBacklogHeaderButton() {
@@ -8865,7 +9402,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
 
   function setupKeyboardShortcuts() {
     document.addEventListener('keydown', (e) => {
-      if (document.querySelector('.modal-overlay:not([hidden])')) return;
+      if (document.querySelector('.modal-overlay:not([hidden]), dialog[open]')) return;
 
       const active = document.activeElement;
       const tag = (active?.tagName || '').toLowerCase();
@@ -8939,7 +9476,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
     setInterval(() => {
       const project = state.data.projects.find((p) => p.id === state.selectedProjectId);
       if (!project) return;
-      if (!project.tasks.some((t) => t.status === 'waiting')) return;
+      if (!project.tasks.some((t) => t.status === 'waiting' || window.TaskInteractions.taskOnHold(t))) return;
       if (state.editingTaskId || state.editingTitleTaskId) {
         updateWaitingPillLabels(project);
         renderSummary(project);
@@ -8961,6 +9498,7 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
   setupEditProjectForm();
   setupDeleteProject();
   setupTaskBacklogHeaderButton();
+  setupAutoSortHeaderButton();
   setupToggleAllProgressButton();
   setupFocusButton();
   setupWorkspaceButton();
@@ -8971,6 +9509,16 @@ function locationOwnerNamespace(value,{sid,sdk='',query='',metadata=false,taskId
   setupSidebarResize();
   setupKeyboardShortcuts();
   setupCursorRunModal();
+  els.settingsBtn.addEventListener('click', openSettings);
+  els.settingsDone.addEventListener('click', closeSettings);
+  els.settingsModal.addEventListener('click', (e) => {
+    if (e.target === els.settingsModal) closeSettings();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || els.settingsModal.hidden) return;
+    e.preventDefault();
+    closeSettings();
+  });
   setupTaskFocusModal();
   setupLaunchPresetModal();
   setupShellCommandEditor();

@@ -15,6 +15,7 @@
     <script src="financial_usage.js" defer></script>
     <script src="claude_reported_cost.js" defer></script>
   <script src="claude_local_native_usage.js" defer></script>
+    <script src="hover_card.js" defer></script>
     <script src="live_feed_ui.js" defer></script>
     <script src="process_hide_rules.js" defer></script>
     <script src="task_interactions.js" defer></script>
@@ -61,6 +62,185 @@
         </div>
       </div>
     </div>
+    <dialog id="stuck-timer-dialog" class="modal" aria-labelledby="stuck-timer-title">
+      <form>
+        <h3 id="stuck-timer-title" class="modal-title">Auto-clear stuck</h3>
+        <label for="stuck-timer-value" id="stuck-timer-label" class="field-label"></label>
+        <input id="stuck-timer-value" required autofocus />
+        <div class="modal-actions">
+          <button type="submit" class="primary-button">Set auto-clear</button>
+          <button type="button" class="ghost-button">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="settings-modal" class="modal-overlay" hidden>
+      <div class="modal settings-modal" role="dialog" aria-labelledby="settings-modal-title" aria-modal="true">
+        <h3 id="settings-modal-title" class="modal-title">Settings</h3>
+        <p class="settings-intro">These apply to every project. A project's own options are under its <strong>Edit</strong>.</p>
+        <section id="auto-context-settings" class="settings-section">
+          <h4>Auto context</h4>
+          <p class="hint">A three-line card on each task, written when you send a message and again when the agent finishes.</p>
+          <div class="settings-grid">
+            <label for="setting-auto-context-tool">Tool</label>
+            <select id="setting-auto-context-tool"><option value="">Off</option></select>
+            <label for="setting-auto-context-model">Model</label>
+            <input id="setting-auto-context-model" type="text" maxlength="80" autocomplete="off" placeholder="Choose a tool first" />
+          </div>
+          <div class="auto-context-settings-actions">
+            <button type="button" class="ghost-button" id="setting-auto-context-test">Test</button>
+            <span id="setting-auto-context-status" role="status"></span>
+          </div>
+          <p id="setting-auto-context-test-result" class="auto-context-test-result" hidden></p>
+          <p id="setting-auto-context-privacy" class="hint">Summaries are off until you choose a tool.</p>
+          <p id="setting-auto-context-cost-history" class="hint" hidden><a href="/private/auto-context-usage" target="_blank" rel="noopener">Cost history</a></p>
+          <p id="setting-auto-context-hooks" class="hint" hidden></p>
+        </section>
+        <section id="auto-todo-settings" class="settings-section">
+          <h4>Auto TODO</h4>
+          <p class="hint">Needs an Auto context tool.</p>
+          <label class="app-setting-row"><input type="checkbox" id="setting-auto-todo-on-watch" />
+            <span>When you start watching</span></label>
+          <p class="hint">Writes a task's first <code>[ ]</code> line when you start watching an agent or process and its text box is empty.</p>
+          <label class="app-setting-row"><input type="checkbox" id="setting-auto-todo-on-prompt" />
+            <span>For each prompt you send</span></label>
+          <p class="hint">Adds a <code>[ ]</code> line to the task for every prompt you send its Claude Code or Codex agent, and ticks the one before it.</p>
+          <label class="app-setting-row"><input type="checkbox" id="setting-auto-todo-manual" />
+            <span>On request</span></label>
+          <p class="hint">Right-click a bare <code>[ ]</code> line, or press Ctrl+. (on a selected task it adds a new line).</p>
+          <label class="app-setting-row"><input type="checkbox" id="setting-auto-todo-clear-completed" />
+            <span>Clear completed lines when adding a TODO</span></label>
+          <p class="hint">Removes all <code>[x]</code> lines, including the previous TODO, when a prompt or Ctrl+. adds a new TODO. Off by default.</p>
+        </section>
+        <!-- P14: per-instance settings, saved on this Orchestra (dev and the desktop app each
+             keep their own). Plain wording — this is the only in-app way to turn the Claude in
+             Chrome panel text feed on; before it, the switch was an env var and a restart. -->
+        <section id="app-settings-section" class="settings-section app-settings-section">
+          <h4>Live feed text</h4>
+          <div class="settings-option" id="setting-claude-ordinary-content-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-claude-ordinary-content" />
+              <span>Show prompt and Bash details for Claude Code watches</span></label>
+            <p class="hint">Adds an "Observed prompt and Bash details" section to the live card of each local Claude Code
+              chat you start watching: the full prompt you sent, and each Bash command with its output. Applies to watches
+              started after you change it; a card's own Show/Hide button changes just that watch. Off unless you turn it on.</p>
+          </div>
+          <div class="settings-option" id="setting-cic-panel-text-option">
+            <label class="app-setting-row">
+              <input type="checkbox" id="setting-cic-panel-text" />
+              <span>Show Claude in Chrome panel text in the live feed</span>
+            </label>
+            <p class="hint">
+              Copies prompt previews, replies and tool activity from the linked Claude side panel or
+              its native task history into Orchestra. Native task history can update in the background.
+              Off unless you turn it on.
+            </p>
+            <span id="setting-cic-panel-text-status"></span>
+          </div>
+          <div class="settings-option" id="setting-desktop-cloud-text-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-desktop-cloud-text" />
+              <span>Show cached Claude Cloud conversation text in the live feed</span></label>
+            <p class="hint">Copies available prompts, tool activity and replies from Cowork tasks in the Claude desktop app into Orchestra. Off unless you turn it on.</p>
+          </div>
+        </section>
+        <!-- Vendor requests are opt-in. Each setting takes effect without a restart. -->
+        <section id="vendor-request-settings" class="settings-section">
+          <h4>Requests to vendor servers</h4>
+          <div class="settings-option" id="setting-chatgpt-subagent-status-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-chatgpt-subagent-status" />
+              <span>Ask ChatGPT's server whether a ChatGPT Work sub-agent has finished, and read a finished Chat follow-up</span></label>
+            <p class="hint">When a ChatGPT Work task in the cloud ends its main turn while one of its sub-agents is still
+              running, Orchestra reads the Codex/ChatGPT sign-in on this Mac (~/.codex/auth.json, in memory only) and, with
+              that sign-in, sends chatgpt.com one read-only request each time it checks, naming only the conversation and the
+              sub-agent. It checks each such sub-agent every 15 seconds while it is still running, less often otherwise, and
+              stops when it has finished, or after 6 hours. The task then stays Working until the sub-agent finishes. Off unless you turn it on. While it is off, the
+              task shows Done when its main turn ends, with the sub-agent's state shown as unavailable. When it is on but
+              there is no sign-in or the requests fail, the task falls back to Done the same way. The same box also reads a
+              finished ChatGPT Chat follow-up: when a follow-up turn in a Chat conversation ends and the ChatGPT app has not
+              saved that turn on this Mac yet, Orchestra sends chatgpt.com, with the same sign-in, one read-only request for
+              that conversation, naming only the conversation (one more 30 seconds or more later if the first fails), so the
+              follow-up's model, prompt, tools, notes and reply show when it ends. While the box is off, they show only once
+              the ChatGPT app reloads the conversation by itself, which can take more than half an hour or not happen.</p>
+            <span id="setting-chatgpt-subagent-status-status"></span>
+          </div>
+          <div class="settings-option" id="setting-claude-cowork-background-reads-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-claude-cowork-background-reads" />
+              <span>Claude Desktop Cowork background reads</span></label>
+            <p class="hint">Lets Orchestra's Chrome extension read your Claude Desktop Cowork sessions from claude.ai, using
+              your Chrome sign-in. Off unless you turn it on.</p>
+            <span id="setting-claude-cowork-background-reads-status"></span>
+          </div>
+          <div class="settings-option" id="setting-claude-account-limits-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-claude-account-limits" />
+              <span>Read your Claude usage limits from Anthropic's server</span></label>
+            <p class="hint">While a Claude task on this Mac is on the board, Orchestra reads Claude Code's sign-in on this
+              Mac (the macOS keychain item "Claude Code-credentials" or ~/.claude/.credentials.json, whichever lasts longer)
+              and, with that sign-in, asks api.anthropic.com at most once a minute for your 5-hour and weekly usage. For a
+              Claude Code CLI task it also asks for your organization's prepaid credit balance (the organization
+              Claude Code records in ~/.claude.json). It never refreshes the sign-in or runs a model turn. Off unless you
+              turn it on. While it is off, those tasks show "Claude usage reading is off in Settings" and nothing is read
+              or sent.</p>
+            <span id="setting-claude-account-limits-status"></span>
+          </div>
+          <div class="settings-option" id="setting-grok-account-period-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-grok-account-period" disabled />
+              <span>Read your Grok CLI billing period and credit use</span></label>
+            <p class="hint">For a Grok CLI task on this Mac, Orchestra reads the Grok CLI sign-in from ~/.grok/auth.json.
+              It uses that sign-in to ask cli-chat-proxy.grok.com for your billing dates and how much of your credits you’ve
+              used, at most once a minute. Off unless you turn it on.</p>
+            <span id="setting-grok-account-period-status">Loading…</span>
+          </div>
+          <div class="settings-option" id="setting-grok-cursor-account-period-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-grok-cursor-account-period" disabled />
+              <span>Read your Grok CLI billing period through Grok’s Cursor sign-in</span></label>
+            <p class="hint">Grok CLI 2.0.9 and later sign in with a Cursor account and stop renewing the sign-in the box
+              above uses. With this box and the one above ticked, when that sign-in is missing or expired, Orchestra reads
+              the Cursor sign-in Grok saved in ~/.grok/auth.json and uses it to ask api2.cursor.sh for your billing dates and
+              how much of your credits you’ve used, in two of the requests Grok makes, at most once a minute. It never
+              refreshes the sign-in. Off unless you turn it on.</p>
+            <span id="setting-grok-cursor-account-period-status">Loading…</span>
+          </div>
+          <div class="settings-option" id="setting-agy-cli-account-limits-option">
+            <label class="app-setting-row"><input type="checkbox" id="setting-agy-cli-account-limits" disabled />
+              <span>Read your Antigravity CLI quota and AI-credit balance</span></label>
+            <p class="hint">For an Antigravity CLI task on this Mac, Orchestra reads the Antigravity CLI sign-in from the
+              macOS keychain or the CLI’s sign-in file. It sends that sign-in, the Antigravity client type and the Google
+              Cloud project ID when available to daily-cloudcode-pa.googleapis.com to check your remaining quota and
+              AI-credit balance, at most once a minute. Off unless you turn it on.</p>
+            <span id="setting-agy-cli-account-limits-status">Loading…</span>
+          </div>
+        </section>
+        <section id="hook-settings" class="settings-section">
+          <h4>Hooks</h4>
+          <div id="install-all-hooks-section" class="cursor-hook-install-all">
+            <div class="settings-inline">
+              <button type="button" class="primary-button" id="install-all-hooks-btn">Install hooks on this machine</button>
+              <span id="install-all-hooks-status" role="status"></span>
+            </div>
+            <p class="hint">Local hooks for Claude, Antigravity, and Codex.</p>
+          </div>
+          <details class="settings-advanced">
+            <summary>Each agent</summary>
+            <div id="claude-hook-controls" class="cursor-hook-controls">
+              <span class="settings-agent">Claude <span id="claude-hook-status-text"></span></span>
+              <button type="button" class="ghost-button" id="install-local-claude-hooks-btn">Install</button>
+              <button type="button" class="ghost-button" id="test-claude-hooks-btn">Test capture</button>
+            </div>
+            <div id="gemini-hook-controls" class="cursor-hook-controls">
+              <span class="settings-agent">Antigravity <span id="gemini-hook-status-text"></span></span>
+              <button type="button" class="ghost-button" id="install-local-gemini-hooks-btn">Install</button>
+              <button type="button" class="ghost-button" id="test-gemini-hooks-btn">Test capture</button>
+            </div>
+            <div id="codex-hook-controls" class="cursor-hook-controls">
+              <span class="settings-agent">Codex <span id="codex-hook-status-text"></span></span>
+              <button type="button" class="ghost-button" id="install-local-codex-hooks-btn">Install</button>
+              <button type="button" class="ghost-button" id="test-codex-hooks-btn">Test capture</button>
+            </div>
+          </details>
+        </section>
+        <div class="modal-actions">
+          <button type="button" id="settings-done" class="primary-button">Done</button>
+        </div>
+      </div>
+    </div>
     <div id="task-focus-modal" class="modal-overlay" hidden>
       <form class="modal task-focus-modal" role="dialog" aria-labelledby="task-focus-title" aria-modal="true">
         <h3 id="task-focus-title" class="modal-title">Task Focus</h3>
@@ -98,35 +278,9 @@
           Orchestra Chat Watch Chrome extension.
         </p>
         <div class="cursor-modal-body">
-          <div class="cursor-run-tabs" role="tablist" aria-label="Watcher options">
-            <button
-              type="button"
-              class="cursor-run-tab active"
-              id="cursor-watch-tab"
-              data-cursor-modal-tab="watching"
-              role="tab"
-              aria-selected="true"
-              aria-controls="cursor-watch-panel"
-            >
-              Tracking
-            </button>
-            <button
-              type="button"
-              class="cursor-run-tab"
-              id="cursor-settings-tab"
-              data-cursor-modal-tab="settings"
-              role="tab"
-              aria-selected="false"
-              aria-controls="cursor-settings-panel"
-            >
-              Settings
-            </button>
-          </div>
           <div
             id="cursor-watch-panel"
             class="cursor-modal-panel active"
-            role="tabpanel"
-            aria-labelledby="cursor-watch-tab"
           >
             <!-- T7: the Batch control moved OUT of this panel down to the modal's bottom actions
                  row, where it is a button that turns on like Stuck/Backlog/Focus/Context/Waiting.
@@ -181,145 +335,13 @@
             </form>
             <ul id="cursor-run-list" class="cursor-run-list"></ul>
           </div>
-          <div
-            id="cursor-settings-panel"
-            class="cursor-modal-panel"
-            role="tabpanel"
-            aria-labelledby="cursor-settings-tab"
-            hidden
-          >
-            <!-- P14: per-instance settings, saved on this Orchestra (dev and the desktop app each
-                 keep their own). Plain wording — this is the only in-app way to turn the Claude in
-                 Chrome panel text feed on; before it, the switch was an env var and a restart. -->
-            <div id="app-settings-section" class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row">
-                <input type="checkbox" id="setting-cic-panel-text" />
-                <span>Show Claude in Chrome panel text in the live feed</span>
-              </label>
-              <p class="hint">
-                Copies prompt previews, replies and tool activity from the linked Claude side panel or
-                its native task history into Orchestra. Native task history can update in the background.
-                Off unless you turn it on.
-              </p>
-              <span id="setting-cic-panel-text-status"></span>
-            </div>
-            <div class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row"><input type="checkbox" id="setting-desktop-cloud-text" />
-                <span>Show cached Claude Cloud conversation text in the live feed</span></label>
-              <p class="hint">Copies available prompts, tool activity and replies from Cowork tasks in the Claude desktop app into Orchestra. Off unless you turn it on.</p>
-            </div>
-            <!-- Vendor requests are opt-in. Each setting takes effect without a restart. -->
-            <div class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row"><input type="checkbox" id="setting-chatgpt-subagent-status" />
-                <span>Ask ChatGPT's server whether a ChatGPT Work sub-agent has finished, and read a finished Chat follow-up</span></label>
-              <p class="hint">When a ChatGPT Work task in the cloud ends its main turn while one of its sub-agents is still
-                running, Orchestra reads the Codex/ChatGPT sign-in on this Mac (~/.codex/auth.json, in memory only) and, with
-                that sign-in, sends chatgpt.com one read-only request each time it checks, naming only the conversation and the
-                sub-agent. It checks each such sub-agent every 15 seconds while it is still running, less often otherwise, and
-                stops when it has finished, or after 6 hours. The task then stays Working until the sub-agent finishes. Off unless you turn it on. While it is off, the
-                task shows Done when its main turn ends, with the sub-agent's state shown as unavailable. When it is on but
-                there is no sign-in or the requests fail, the task falls back to Done the same way. The same box also reads a
-                finished ChatGPT Chat follow-up: when a follow-up turn in a Chat conversation ends and the ChatGPT app has not
-                saved that turn on this Mac yet, Orchestra sends chatgpt.com, with the same sign-in, one read-only request for
-                that conversation, naming only the conversation (one more 30 seconds or more later if the first fails), so the
-                follow-up's model, prompt, tools, notes and reply show when it ends. While the box is off, they show only once
-                the ChatGPT app reloads the conversation by itself, which can take more than half an hour or not happen.</p>
-              <span id="setting-chatgpt-subagent-status-status"></span>
-            </div>
-            <div class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row"><input type="checkbox" id="setting-claude-cowork-background-reads" />
-                <span>Claude Desktop Cowork background reads</span></label>
-              <p class="hint">Lets Orchestra's Chrome extension read your Claude Desktop Cowork sessions from claude.ai, using
-                your Chrome sign-in. Off unless you turn it on.</p>
-              <span id="setting-claude-cowork-background-reads-status"></span>
-            </div>
-            <div class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row"><input type="checkbox" id="setting-claude-account-limits" />
-                <span>Read your Claude usage limits from Anthropic's server</span></label>
-              <p class="hint">While a Claude task on this Mac is on the board, Orchestra reads Claude Code's sign-in on this
-                Mac (the macOS keychain item "Claude Code-credentials" or ~/.claude/.credentials.json, whichever lasts longer)
-                and, with that sign-in, asks api.anthropic.com at most once a minute for your 5-hour and weekly usage. For a
-                Claude Code CLI task it also asks for your organization's prepaid credit balance (the organization
-                Claude Code records in ~/.claude.json). It never refreshes the sign-in or runs a model turn. Off unless you
-                turn it on. While it is off, those tasks show "Claude usage reading is off in Settings" and nothing is read
-                or sent.</p>
-              <span id="setting-claude-account-limits-status"></span>
-            </div>
-            <div class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row"><input type="checkbox" id="setting-grok-account-period" disabled />
-                <span>Read your Grok CLI billing period and credit use</span></label>
-              <p class="hint">For a Grok CLI task on this Mac, Orchestra reads the Grok CLI sign-in from ~/.grok/auth.json.
-                It uses that sign-in to ask cli-chat-proxy.grok.com for your billing dates and how much of your credits you’ve
-                used, at most once a minute. Off unless you turn it on.</p>
-              <span id="setting-grok-account-period-status">Loading…</span>
-            </div>
-            <div class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row"><input type="checkbox" id="setting-grok-cursor-account-period" disabled />
-                <span>Read your Grok CLI billing period through Grok’s Cursor sign-in</span></label>
-              <p class="hint">Grok CLI 2.0.9 and later sign in with a Cursor account and stop renewing the sign-in the box
-                above uses. With this box and the one above ticked, when that sign-in is missing or expired, Orchestra reads
-                the Cursor sign-in Grok saved in ~/.grok/auth.json and uses it to ask api2.cursor.sh for your billing dates and
-                how much of your credits you’ve used, in two of the requests Grok makes, at most once a minute. It never
-                refreshes the sign-in. Off unless you turn it on.</p>
-              <span id="setting-grok-cursor-account-period-status">Loading…</span>
-            </div>
-            <div class="cursor-hook-controls app-settings-section">
-              <label class="app-setting-row"><input type="checkbox" id="setting-agy-cli-account-limits" disabled />
-                <span>Read your Antigravity CLI quota and AI-credit balance</span></label>
-              <p class="hint">For an Antigravity CLI task on this Mac, Orchestra reads the Antigravity CLI sign-in from the
-                macOS keychain or the CLI’s sign-in file. It sends that sign-in, the Antigravity client type and the Google
-                Cloud project ID when available to daily-cloudcode-pa.googleapis.com to check your remaining quota and
-                AI-credit balance, at most once a minute. Off unless you turn it on.</p>
-              <span id="setting-agy-cli-account-limits-status">Loading…</span>
-            </div>
-            <div id="auto-context-settings" class="cursor-hook-controls app-settings-section">
-              <h3>Auto context</h3>
-              <label class="app-setting-row" for="setting-auto-context-tool">Tool</label>
-              <select id="setting-auto-context-tool"><option value="">Off</option></select>
-              <label class="app-setting-row" for="setting-auto-context-model">Model</label>
-              <input id="setting-auto-context-model" type="text" maxlength="80" autocomplete="off" placeholder="Choose a tool first" />
-              <div class="auto-context-settings-actions">
-                <button type="button" class="ghost-button" id="setting-auto-context-test">Test</button>
-                <span id="setting-auto-context-status" role="status"></span>
-              </div>
-              <p id="setting-auto-context-test-result" class="auto-context-test-result" hidden></p>
-              <p id="setting-auto-context-privacy" class="hint">Summaries are off until you choose a tool.</p>
-              <p id="setting-auto-context-cost-history" class="hint" hidden><a href="/private/auto-context-usage" target="_blank" rel="noopener">Cost history</a></p>
-              <p id="setting-auto-context-hooks" class="hint" hidden></p>
-            </div>
-            <div id="install-all-hooks-section" class="cursor-hook-install-all">
-              <button type="button" class="primary-button" id="install-all-hooks-btn">Install all hooks</button>
-              <p class="hint">Local hooks for Claude, Antigravity, and Codex.</p>
-              <span id="install-all-hooks-status"></span>
-            </div>
-            <div id="claude-hook-controls" class="cursor-hook-controls">
-              <button type="button" class="ghost-button" id="install-local-claude-hooks-btn">
-                Install local Claude hooks
-              </button>
-              <button type="button" class="ghost-button" id="test-claude-hooks-btn">Test Claude hook capture</button>
-              <span id="claude-hook-status-text"></span>
-            </div>
-            <div id="gemini-hook-controls" class="cursor-hook-controls">
-              <button type="button" class="ghost-button" id="install-local-gemini-hooks-btn">
-                Install local Antigravity hooks
-              </button>
-              <button type="button" class="ghost-button" id="test-gemini-hooks-btn">Test Antigravity hook capture</button>
-              <span id="gemini-hook-status-text"></span>
-            </div>
-            <div id="codex-hook-controls" class="cursor-hook-controls">
-              <button type="button" class="ghost-button" id="install-local-codex-hooks-btn">
-                Install local Codex hooks
-              </button>
-              <button type="button" class="ghost-button" id="test-codex-hooks-btn">Test Codex hook capture</button>
-              <span id="codex-hook-status-text"></span>
-            </div>
-          </div>
         </div>
         <div class="modal-actions">
           <button type="button" id="cursor-wait-stuck" class="ghost-button modal-toggle">Stuck</button>
           <button type="button" id="cursor-wait-backlog" class="ghost-button modal-toggle">Backlog</button>
           <button type="button" id="cursor-wait-focus" class="ghost-button modal-toggle">Focus</button>
           <button type="button" id="cursor-wait-context" class="ghost-button modal-toggle">Context</button>
+          <button type="button" id="cursor-wait-deep" class="ghost-button modal-toggle">Deep</button>
           <button type="button" id="cursor-wait-add-title" class="ghost-button">Add Header</button>
           <button type="button" id="cursor-wait-set-done" class="ghost-button">Set to done</button>
           <button type="button" id="cursor-wait-manual" class="ghost-button modal-toggle">Waiting</button>
@@ -461,6 +483,9 @@
           </div>
           <p class="hint">Workspace launch targets run as shell commands on your Mac.</p>
         </form>
+        <button type="button" id="settings-btn" class="ghost-button sidebar-settings-btn" title="Settings">
+          <span aria-hidden="true">⚙</span><span class="sidebar-settings-label">Settings</span>
+        </button>
       </aside>
       <section class="pane">
         <!-- O45: shown after Orchestra's background service lost access to files (GET /api/state
@@ -481,6 +506,7 @@
               <button id="delete-project-btn" class="icon-button danger" title="Delete project">Delete</button>
               <button id="toggle-all-progress-btn" class="icon-button" title="Hide or show progress on every task in this project">Hide all progress</button>
               <button type="button" id="toggle-task-backlog-btn" class="icon-button">Show Backlog</button>
+              <button type="button" id="toggle-auto-sort-btn" class="icon-button">Auto sort</button>
               <button type="button" id="workspace-btn" class="icon-button pane-header-end" title="Open Workspace">Open Workspace</button>
             </div>
           </header>
@@ -528,11 +554,6 @@
               <span>Live mode</span>
             </label>
             <p class="hint">Show what tracked agents are doing inline in each task row — the status pill gets a caret that expands the live feed. Off = plain task list. Saved per project.</p>
-            <label class="checkbox-label">
-              <input name="auto_todo" type="checkbox" />
-              <span>Auto TODO</span>
-            </label>
-            <p class="hint">When you start watching an agent or process on a task with an empty text box, write its first <code>[ ]</code> TODO. Needs an Auto Context tool in Settings. Right-click Auto TODO works either way.</p>
             <div class="color-row" role="radiogroup" aria-label="Color"></div>
             <div class="form-actions">
               <button type="submit" class="primary-button">Save</button>

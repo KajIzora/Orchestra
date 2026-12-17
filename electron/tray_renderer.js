@@ -133,13 +133,70 @@
 
   function backgroundTooltip(background){return background.rows.map(t=>`${t.description || 'Background work'} · ${t.kind || 'background'}${t.age ? ' · age '+t.age : ''}\n${t.observation}${t.command ? '\n'+t.command : ''}`).join('\n\n');}
 
-  function appendLiveMetadata(copy, task, row) {
-    const background=backgroundView(task);
-    if(background.rows.length || background.label){
-      const label=document.createElement('span');label.className='task-background';label.textContent=background.label;
-      label.title=backgroundTooltip(background);
-      copy.appendChild(label);row.classList.toggle('has-running-background',background.rows.some(t=>t.confirmed));
+  // Background work on a row: a count chip at the row's end for what the census confirms running (its dot fades), and a
+  // line for the rest (last observed, unavailable, still checking). Re-run every 2 s, so confirmation decays in place.
+  function syncBackground(row, task) {
+    const background=backgroundView(task),running=background.rows.filter(t=>t.confirmed).length;
+    const rest=!background.rows.length ? background.label : [background.rows.length-running ? `${background.rows.length-running} last observed` : '',
+      task.backgroundSourceStatus==='unavailable' ? 'list may be incomplete' : ''].filter(Boolean).join(' · ');
+    let label=row.querySelector('.task-background'),chip=row.querySelector('.running-chip');
+    if(rest && !label){label=document.createElement('span');label.className='task-background';row.querySelector('.task-copy').appendChild(label);}
+    if(label){label.hidden=!rest;label.textContent=rest;label.title=backgroundTooltip(background);}
+    if(running && !chip){
+      chip=document.createElement('span');chip.className='running-chip';
+      const dot=document.createElement('span');dot.className='running-dot';
+      chip.append(dot,document.createElement('span'));row.appendChild(chip);
     }
+    if(chip){chip.hidden=!running;chip.lastChild.textContent=String(running);chip.title=`${running} running in the background\n\n${backgroundTooltip(background)}`;}
+    row.classList.toggle('has-running-background',running > 0);
+    if(background.rows.length || background.label)row.dataset.background='1';
+  }
+
+  // The row's hover card. The Linux host draws it as its own window beside the panel and the Electron
+  // menu bar as a second window (electron/main.cjs); with neither, the same content is a native tooltip.
+  let hoverTimer = 0;
+
+  function rowHover(task) {
+    const hover=task.hover || {todo:[],autoContext:'',usage:[]};
+    const commands=backgroundView(task).rows.filter(t=>t.confirmed).map(t=>({description:t.description || '',command:t.command || ''}));
+    return {todo:hover.todo || [],autoContext:hover.autoContext || '',commands,usage:hover.usage || []};
+  }
+
+  function hoverPlainText(hover) {
+    return [
+      hover.todo.join('\n'),
+      hover.autoContext && `Auto context:\n${hover.autoContext}`,
+      hover.commands.length && `Running in background:\n${hover.commands.map((c) => `• ${c.description ? `${c.description}\n  ` : ''}${c.command}`).join('\n')}`,
+      hover.usage.length && `Usage:\n${hover.usage.map((u) => `${u.label} ${u.value}${u.note ? ` · ${u.note}` : ''}`).join('\n')}`,
+    ].filter(Boolean).join('\n\n');
+  }
+
+  function hideHover() {
+    window.clearTimeout(hoverTimer);
+    hoverTimer = 0;
+    if (typeof api.hideHover === 'function') api.hideHover();
+  }
+
+  function attachHover(row, task) {
+    const hover = rowHover(task);
+    if (!hover.todo.length && !hover.autoContext && !hover.commands.length && !hover.usage.length) return;
+    if (typeof api.showHover !== 'function') {
+      row.title = hoverPlainText(hover);
+      return;
+    }
+    row.addEventListener('mouseenter', () => {
+      window.clearTimeout(hoverTimer);
+      hoverTimer = window.setTimeout(() => {
+        const rect = row.getBoundingClientRect();
+        // Built at show time, so the running list is what the census confirms now.
+        api.showHover({ top: rect.top, bottom: rect.bottom }, rowHover(task));
+      }, 300);
+    });
+    row.addEventListener('mouseleave', hideHover);
+  }
+
+  function appendLiveMetadata(copy, task, row) {
+    syncBackground(row, task);
     if(Number.isInteger(task.activeChildren) && task.activeChildren > 0){const children=document.createElement('span');children.className='task-live-meta';children.textContent=`${task.activeChildren} active subagent${task.activeChildren === 1 ? '' : 's'}`;copy.appendChild(children);}
     for(const text of window.FinancialUsage?.lines(task.financial,Date.now()) || []){
       const finance=document.createElement('span');finance.className='task-financial';finance.textContent=text;
@@ -171,6 +228,13 @@
     title.textContent = task.title;
     copy.appendChild(title);
 
+    if (task.location) {
+      const location = document.createElement('span');
+      location.className = 'task-location';
+      location.textContent = task.location;
+      copy.appendChild(location);
+    }
+
     if (task.taskLine) {
       const taskLine = document.createElement('span');
       taskLine.className = 'task-line';
@@ -178,8 +242,9 @@
       copy.appendChild(taskLine);
     }
 
-    appendLiveMetadata(copy,task,row);
     row.appendChild(copy);
+    appendLiveMetadata(copy,task,row);
+    attachHover(row, task);
     row.addEventListener('click', () => focusTask(row, project.id, task.id));
     return row;
   }
@@ -306,6 +371,8 @@
   }
 
   function renderModel(model) {
+    // The hovered row is about to be replaced; its card would otherwise outlive it.
+    hideHover();
     lastRenderedModel=model;
     projectsHost.replaceChildren();
     const projects = Array.isArray(model?.projects) ? model.projects : [];
@@ -397,10 +464,10 @@
     if(document.hidden)return;
     for(const finance of document.querySelectorAll('.task-financial[data-expires-at]'))if(Date.parse(finance.dataset.expiresAt) <= Date.now())finance.remove();
     // Decay confirmation even if the backend stops responding.
-    for(const label of document.querySelectorAll('.task-background')){
-      const project=lastRenderedModel?.projects?.find(p=>p.id === label.closest('.task-row')?.dataset.projectId);
-      const row=label.closest('.task-row'),task=project && findTaskEntry(project.tasks,row?.dataset.taskId);
-      if(task){const background=backgroundView(task);label.textContent=background.label;label.title=backgroundTooltip(background);row.classList.toggle('has-running-background',background.rows.some(t=>t.confirmed));}
+    for(const row of document.querySelectorAll('.task-row[data-background]')){
+      const project=lastRenderedModel?.projects?.find(p=>p.id === row.dataset.projectId);
+      const task=project && findTaskEntry(project.tasks,row.dataset.taskId);
+      if(task)syncBackground(row,task);
     }
     refresh();
   }, 2_000);

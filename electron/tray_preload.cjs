@@ -13,6 +13,18 @@ const trayBridge = Object.freeze({
   hide() {
     return ipcRenderer.invoke('orchestra-tray:hide');
   },
+  // The row's hover card, drawn by the main process beside the panel (electron/main.cjs showTrayHover).
+  showHover(rect, hover) {
+    ipcRenderer.send('orchestra-tray:hover', {
+      top: Number(rect?.top) || 0,
+      bottom: Number(rect?.bottom) || 0,
+      dark: !!window.matchMedia?.('(prefers-color-scheme: dark)').matches,
+      todo: hover?.todo, autoContext: hover?.autoContext, commands: hover?.commands, usage: hover?.usage,
+    });
+  },
+  hideHover() {
+    ipcRenderer.send('orchestra-tray:hover-hide');
+  },
   reportContentHeight(height) {
     ipcRenderer.send('orchestra-tray:content-height', height);
   },

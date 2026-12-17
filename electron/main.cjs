@@ -17,11 +17,8 @@ const http = require('http');
 const { spawn, execFileSync } = require('child_process');
 const { performance } = require('perf_hooks');
 
-const {
-  buildCompactTrayModel,
-  withCompactTrayFeedMetadata,
-  unavailableCompactTrayFeed,
-} = require(path.join(__dirname, '..', 'lib', 'tray_state.js'));
+const { buildCompactTrayModelWithFeeds } = require(path.join(__dirname, '..', 'lib', 'tray_state.js'));
+const { HOVER_CARD_WIDTH, trayHoverMessage, trayHoverGeometry, trayHoverHtml } = require(path.join(__dirname, '..', 'lib', 'tray_hover.js'));
 const {
   calculateTrayPanelGeometry,
   pointerOverTrayIcon,
@@ -545,7 +542,67 @@ function showOrCreateMainWindow() {
 
 function hideTrayPanel() {
   trayTrace('hide', { visible: !!(trayWindow && !trayWindow.isDestroyed() && trayWindow.isVisible()) });
+  hideTrayHover();
   if (trayWindow && !trayWindow.isDestroyed()) trayWindow.hide();
+}
+
+// The row's hover card (lib/tray_hover.js): a second, non-focusable window beside the panel, level with the hovered row,
+// showing the payload the tray renderer sends (todo, Auto context, running background work, usage). Informational only:
+// it takes no clicks. A newer show or a hide supersedes a card still loading.
+let trayHoverWindow = null;
+let trayHoverSeq = 0;
+
+function hideTrayHover() {
+  trayHoverSeq += 1;
+  if (trayHoverWindow && !trayHoverWindow.isDestroyed()) trayHoverWindow.hide();
+}
+
+async function showTrayHover(payload) {
+  const hover = trayHoverMessage(payload);
+  if (!hover || !trayWindow || trayWindow.isDestroyed() || !trayWindow.isVisible()) return;
+  const seq = ++trayHoverSeq;
+  if (!trayHoverWindow || trayHoverWindow.isDestroyed()) {
+    trayHoverWindow = new BrowserWindow({
+      type: process.platform === 'darwin' ? 'panel' : undefined,
+      width: HOVER_CARD_WIDTH,
+      height: 120,
+      useContentSize: true,
+      show: false,
+      frame: false,
+      focusable: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      hiddenInMissionControl: true,
+      hasShadow: true,
+      roundedCorners: true,
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, spellcheck: false },
+    });
+    if (process.platform === 'darwin') {
+      trayHoverWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+    }
+    trayHoverWindow.setAlwaysOnTop(true, 'screen-saver');
+    trayHoverWindow.setIgnoreMouseEvents(true);
+    trayHoverWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    trayHoverWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+    trayHoverWindow.on('closed', () => { trayHoverWindow = null; });
+  }
+  try {
+    await trayHoverWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(trayHoverHtml(hover))}`);
+    const height = await trayHoverWindow.webContents.executeJavaScript('document.getElementById("card").getBoundingClientRect().height');
+    if (seq !== trayHoverSeq || !trayWindow || trayWindow.isDestroyed() || !trayWindow.isVisible()) return;
+    const panel = trayWindow.getBounds();
+    const place = trayHoverGeometry({ panel, workArea: screen.getDisplayMatching(panel).workArea, rowTop: hover.top, height: Number(height) || 120 });
+    trayHoverWindow.setContentSize(place.width, place.height, false);
+    trayHoverWindow.setPosition(place.x, place.y, false);
+    trayHoverWindow.showInactive();
+  } catch (err) {
+    logDesktop(`tray hover failed: ${err.message}`);
+  }
 }
 
 /**
@@ -796,27 +853,21 @@ function registerTrayIpc() {
     if (backendPort == null) return { ok: false, error: 'Orchestra is not ready.' };
     try {
       const state = await fetchTrackerState(backendPort);
-      const model=buildCompactTrayModel(state.projects),feeds=new Map();
-      const projectIds=new Set(model.projects.map(project=>project.id));
-      for(const id of trayLiveFeedCache.keys())if(!projectIds.has(id))trayLiveFeedCache.delete(id);
-      await Promise.allSettled(model.projects.map(async project=>{
-        const ids=project.tasks.flatMap(entry=>entry.kind === 'batch' ? (entry.tasks || []).map(task=>task.id) : [entry.id]);
-        try {
-          const payload=await httpRequestJson(backendPort,`/api/projects/${encodeURIComponent(project.id)}/live-feed?tasks=${encodeURIComponent(ids.join(','))}`,{timeoutMs:2500});
-          const metadata={now:payload.now,tasks:(payload.tasks || []).map(row=>({task_id:row.task_id,session_key:row.session_key,
-            watch_binding_sha256:row.watch_binding_sha256,watch_linked_at:row.watch_linked_at,watch_execution_mode:row.watch_execution_mode,
-            lifecycle:{background_tasks:row.lifecycle?.background_tasks || [],background_source_status:row.lifecycle?.background_source_status,usage:row.lifecycle?.usage},agents:(row.agents || []).map(child=>({state:child.state}))}))};
-          trayLiveFeedCache.set(project.id,metadata);feeds.set(project.id,metadata);
-        } catch {
-          const retained=trayLiveFeedCache.get(project.id);
-          if(retained)feeds.set(project.id,unavailableCompactTrayFeed(retained));
-        }
-      }));
-      return { ok: true, model: withCompactTrayFeedMetadata(model,state.projects,feeds) };
+      const model = await buildCompactTrayModelWithFeeds(state.projects, (projectId, ids) => httpRequestJson(backendPort,
+        `/api/projects/${encodeURIComponent(projectId)}/live-feed?tasks=${encodeURIComponent(ids.join(','))}`, { timeoutMs: 2500 }),
+      trayLiveFeedCache);
+      return { ok: true, model };
     } catch (err) {
       logDesktop(`tray fetch state failed: ${err.message}`);
       return { ok: false, error: 'Could not load tasks.' };
     }
+  });
+
+  ipcMain.on('orchestra-tray:hover', (event, payload) => {
+    if (isTrayIpcSender(event)) showTrayHover(payload);
+  });
+  ipcMain.on('orchestra-tray:hover-hide', (event) => {
+    if (isTrayIpcSender(event)) hideTrayHover();
   });
 
   ipcMain.handle('orchestra-tray:focus-task', async (event, payload) => {
